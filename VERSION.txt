@@ -1,0 +1,6 @@
+﻿Version: burmalda-m27-rebrand
+Type: source
+Parent: m26-pgo
+Date: 2026-12-12
+Status: TESTED_OK
+Note: Autonomous Burmalda rebrand (burmalda.exe, BURMALDA_BUILD_ID, 0% shader cache rebuild, PGO Pass-2 reuse)
