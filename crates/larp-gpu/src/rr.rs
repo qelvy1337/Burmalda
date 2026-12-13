@@ -395,8 +395,16 @@ pub(crate) fn eval_succeeded() {
     USED.fetch_add(1, Relaxed);
 }
 
+fn note_failure() {
+    if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
+        tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");
+        convert::release_targets();
+    }
+}
+
 pub(crate) fn creation_failed() {
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
+    note_failure();
 }
 
 pub(crate) fn release_guides() {
@@ -405,9 +413,7 @@ pub(crate) fn release_guides() {
 
 pub(crate) fn eval_failed(code: u32) {
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
-    if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
-        tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");
-    }
+    note_failure();
 }
 
 pub(crate) struct Guides {

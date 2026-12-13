@@ -406,9 +406,9 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The twin's texture, for the unordered access views of `this`.
-pub(crate) fn twin_resource<'a>(
+pub(crate) fn twin_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -417,16 +417,14 @@ pub(crate) fn twin_resource<'a>(
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    twin.map(|t| t.colour.texture.clone())
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
-pub(crate) fn twin_plane_resource<'a>(
+pub(crate) fn twin_plane_resource(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -436,10 +434,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    twin.plane.as_ref().map(|p| p.texture.clone())
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -1435,6 +1430,8 @@ pub(crate) fn cast_at(
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
+        // Pin an alive reference before releasing the table lock so `written`
+        // cannot be dropped concurrently during `hosted(written, true)`.
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
         let written = *targets.get(&address)? as This;
         let w = &resource(written).desc;
@@ -1444,11 +1441,14 @@ pub(crate) fn cast_at(
         if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
             return Some(Err(Left::Shape));
         }
+        // SAFETY: `written` cannot finish dropping while `TARGETS_AT` is locked.
+        if !unsafe { object::add_ref_alive(written) } {
+            return None;
+        }
         written
     };
-    // shortcut: as for `alias_of`'s answer, the texture is used after the
-    // table's lock is let go: the title releases a texture only after the
-    // lists that name it ran, and rewrites the views placed at it.
+    // SAFETY: `written` was just pinned under `TARGETS_AT`.
+    let _held = unsafe { Held::from_pinned(written) };
     match hosted(written, true) {
         Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
         _ => Some(Err(Left::NotCastable)),
@@ -1627,9 +1627,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// gone by now (whoever found it holds nothing of it): it is looked up
 /// under the table's lock, which a texture leaves before it is freed.
 pub(crate) fn host_copy_stated(resource: This) -> bool {
-    let all = textures();
-    all.contains(&(resource as usize))
-        && crate::descriptor::waits(resource as usize)
+    let pinned = {
+        let all = textures();
+        // SAFETY: a registered texture cannot finish dropping while `TEXTURES` is locked.
+        all.contains(&(resource as usize)) && unsafe { object::add_ref_alive(resource) }
+    };
+    if !pinned {
+        return false;
+    }
+    // SAFETY: `resource` was just pinned under `TEXTURES` and `all` is already dropped.
+    let _held = unsafe { Held::from_pinned(resource) };
+    crate::descriptor::waits(resource as usize)
         && host_waits(resource)
         && hosted(resource, true).is_some()
 }
@@ -2118,13 +2126,21 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
-/// Keeps a title texture referenced until dropped.
+/// Keeps a title resource referenced until dropped.
 pub(crate) struct Held(This);
 
 // SAFETY: `This` is a synchronized refcounted title resource address.
 unsafe impl Send for Held {}
+// SAFETY: `This` is a synchronized refcounted title resource address.
+unsafe impl Sync for Held {}
 
 impl Held {
+    /// Wraps a resource pointer whose reference count was already incremented
+    /// via `add_ref_alive`.
+    pub(crate) unsafe fn from_pinned(this: This) -> Self {
+        Self(this)
+    }
+
     pub(crate) fn get(&self) -> This {
         self.0
     }
@@ -2136,15 +2152,21 @@ impl Drop for Held {
     }
 }
 
-/// Pins a live title texture at `address` if it is still registered in [`TEXTURES`].
-pub(crate) fn held_texture(address: usize) -> Option<Held> {
+/// Increments the reference count of a live title texture at `address` if it is
+/// still registered in [`TEXTURES`]. Caller owns one reference on success.
+pub(crate) fn pin_texture_raw(address: usize) -> bool {
     if address == 0 {
-        return None;
+        return false;
     }
     let all = textures();
     let this = address as This;
     // SAFETY: a registered texture cannot finish dropping while this table is locked.
-    (all.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
+    all.contains(&address) && unsafe { object::add_ref_alive(this) }
+}
+
+/// Pins a live title texture at `address` if it is still registered in [`TEXTURES`].
+pub(crate) fn held_texture(address: usize) -> Option<Held> {
+    pin_texture_raw(address).then(|| Held(address as This))
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
@@ -2404,6 +2426,15 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if should_promote_committed_rt_dsv(
+                    heap.Type,
+                    desc1.Flags,
+                    desc1.Width,
+                    crate::cardmem::budget_bytes(),
+                    crate::cardmem::residency_rt_high(),
+                ) {
+                    promote_committed_rt_dsv(&host.device, &t);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
@@ -3331,8 +3362,58 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
         out,
     )
 }
+/// Unlinks `this` from all global lookup tables after its last reference
+/// hits zero and strictly before `Box::from_raw` constructs `&mut Resource`,
+/// preventing concurrent `add_ref_alive` / table readers from aliasing `&mut`.
+/// Each lock is acquired and released sequentially without holding any lock
+/// across `Resource::drop`.
+fn unlink_before_drop(this: This) {
+    crate::descriptor::forget(this as usize);
+    let r = resource(this);
+    if r.desc.dimension != BUFFER {
+        textures().remove(&(this as usize));
+        if !fills(&r.desc) {
+            let at = r.data() as u64;
+            let removed = {
+                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                if targets.get(&at) == Some(&(this as usize)) {
+                    targets.remove(&at);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                object_changed(at);
+            }
+        }
+        if let Backing::Address(at) = r.backing
+            && !r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let empty = {
+                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(objects) = addressed.get_mut(&(at as u64)) {
+                    let addr = this as usize;
+                    objects.retain(|&o| o != addr);
+                    if objects.is_empty() {
+                        addressed.remove(&(at as u64));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if empty {
+                object_changed(at as u64);
+            }
+        }
+    }
+}
+
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_held::<Resource, ()>(this, || unlink_before_drop(this))
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
@@ -3489,6 +3570,88 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 };
 
 #[cfg(test)]
+pub(crate) fn new_test_resource(dimension: u32) -> This {
+    let desc = ResourceDesc {
+        dimension,
+        alignment: 65536,
+        width: 256,
+        height: u32::from(dimension != BUFFER).max(1),
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: if dimension == BUFFER { 0 } else { 28 },
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0,
+    };
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+    let res = new_resource(desc, heap, 0, Backing::Address(std::ptr::null_mut()), 0, std::ptr::null(), &[]);
+    let ptr = Box::into_raw(res).cast();
+    object::add_ref(ptr);
+    ptr
+}
+
+pub(crate) fn should_promote_committed_rt_dsv(
+    heap_type: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    width: u64,
+    budget: u64,
+    enabled: bool,
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
+    };
+    enabled
+        && heap_type == D3D12_HEAP_TYPE_DEFAULT
+        && (flags
+            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            != D3D12_RESOURCE_FLAG_NONE
+        && !(budget > 0 && budget < (9 << 30) && width > 2560)
+}
+
+/// Promotes a newly created committed `DEFAULT` RT/DSV to `D3D12_RESIDENCY_PRIORITY_HIGH`.
+///
+/// SAFETY / D3D12 INVARIANT: must ONLY be called on committed `ID3D12Resource`s
+/// (`!pooled.get()`), NEVER on `CreatePlacedResource` targets or `texheap` blocks.
+fn promote_committed_rt_dsv(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESIDENCY_PRIORITY_HIGH, ID3D12Device1, ID3D12Pageable,
+    };
+    use windows::core::Interface as _;
+    let Ok(dev1) = device.cast::<ID3D12Device1>() else {
+        return;
+    };
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
+        return;
+    };
+    let objects = [Some(pageable)];
+    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+    // SAFETY: single valid committed resource pageable and matching priority array.
+    let hr = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    if let Err(error) = hr {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(%error, "residency: SetResidencyPriority(HIGH) on committed RT/DSV refused (said once)");
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_release_resource(this: This) -> u32 {
+    resource_release(this)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3521,5 +3684,31 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(other, p1.map(|p| p as usize));
+    }
+
+    #[test]
+    fn committed_rt_dsv_residency_promotion_predicate_is_strict() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+        };
+        const GIB: u64 = 1 << 30;
+        let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let dsv = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        // 12 GB & 16 GB committed DEFAULT RT/DSV promoted.
+        assert!(should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_DEFAULT, rt, 2560, 11 * GIB, true));
+        assert!(should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_DEFAULT, dsv, 3840, 15 * GIB, true));
+        // Non-RT/DSV textures (SRV/UAV only) stay NORMAL.
+        assert!(!should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, 2560, 15 * GIB, true));
+        assert!(!should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_DEFAULT, uav, 2560, 15 * GIB, true));
+        // UPLOAD/READBACK never promoted.
+        assert!(!should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_UPLOAD, rt, 1920, 15 * GIB, true));
+        // Disabled via LARP_RESIDENCY_ALIAS_POOL=0.
+        assert!(!should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_DEFAULT, rt, 1920, 15 * GIB, false));
+        // 8 GB guard skips 4K RT pinning so shaders/geometry aren't starved.
+        assert!(!should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_DEFAULT, rt, 3840, 7 * GIB, true));
+        assert!(should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_DEFAULT, rt, 1920, 7 * GIB, true));
     }
 }

@@ -9,7 +9,7 @@
 //! - Vehicle camera auto-center (`VehicleAutoCenter = auto | off | on`,
 //!   `F8` cycles live): hooks `0x1407c5ee1 -> 0x140b69900`; `auto` holds the
 //!   camera free for 1.5 s after mouse motion before letting the title center
-//!   behind the vehicle (classic PC feel).
+//!   behind the vehicle (GTA V PC feel).
 //! - Cinematic Camera detection (`camCinematicDirector` / dominant rendered
 //!   director): lets `gameinput::mnk` yield `Space` back to `X` (Auto Drive)
 //!   and keep `LMB`/`RMB` on `RT`/`LT` for `SPEED 1 / 2 / 3` prompts.
@@ -71,7 +71,7 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// Vehicle ECS component table (`0x144db6340`) & tag manager (`0x1401a2a90`, `0x144efb330`):
-/// The title checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
+/// GTA VI checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
 /// 21 times in its own vehicle input dispatcher (`0x1412ae4e0`) to suppress driving controls.
 const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
 const VEH_COMP_MAP: usize = 0x0abb_dff0;
@@ -86,7 +86,7 @@ const VEH_TAG_WHEELCHAIR: u32 = 0xb9c8_d333;
 pub enum AutoCenterMode {
     /// Never auto-center the vehicle camera.
     Off = 0,
-    /// Hold the vehicle camera free for 1.5 s after mouse motion (classic PC feel).
+    /// Hold the vehicle camera free for 1.5 s after mouse motion (GTA V PC feel).
     #[default]
     Auto = 1,
     /// Stock console auto-center behavior.
@@ -479,7 +479,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
-/// Whether the title's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
+/// Whether GTA VI's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
 /// camera director is currently active.
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);

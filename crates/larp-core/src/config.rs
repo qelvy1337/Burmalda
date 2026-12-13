@@ -21,12 +21,18 @@ pub struct Config {
 }
 
 impl Config {
-    /// Loads configuration from the environment.
+    /// Loads configuration from the environment (`LARP_*` preferred, with
+    /// `VICTORY_*` fallback for VIrage and ScriptHook runners).
     pub fn load() -> Result<Self> {
         let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
-        Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
+        let cache_dir = env_path("LARP_CACHE_DIR")
+            .or_else(|| env_path("VICTORY_CACHE_DIR"))
+            .map_or_else(|| default_dir("cache"), Ok)?;
+        let data_dir = env_path("LARP_DATA_DIR")
+            .or_else(|| env_path("VICTORY_DATA_DIR"))
+            .map_or_else(|| default_dir("data"), Ok)?;
+        let game_dir = env_path("LARP_GAME_DIR").or_else(|| env_path("VICTORY_GAME_DIR"));
+        Ok(Config { game_dir, cache_dir, data_dir })
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.

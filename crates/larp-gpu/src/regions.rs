@@ -144,6 +144,47 @@ enum Owner {
     Taken,
 }
 
+/// 512-bit summary of 4 MiB chunks (`1 << 22`) currently overlapping any `Owner::Taken` range.
+const TAKEN_CHUNK_SHIFT: u32 = 22;
+const TAKEN_CHUNK_BITS: usize = 512;
+const TAKEN_CHUNK_WORDS: usize = TAKEN_CHUNK_BITS / 64;
+
+#[inline]
+fn set_chunk_bits(chunks: &mut [u64; TAKEN_CHUNK_WORDS], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let lo = start >> TAKEN_CHUNK_SHIFT;
+    let hi = (end - 1) >> TAKEN_CHUNK_SHIFT;
+    if hi - lo >= TAKEN_CHUNK_BITS - 1 {
+        *chunks = [u64::MAX; TAKEN_CHUNK_WORDS];
+        return;
+    }
+    for c in lo..=hi {
+        let idx = c & (TAKEN_CHUNK_BITS - 1);
+        chunks[idx >> 6] |= 1u64 << (idx & 63);
+    }
+}
+
+#[inline]
+fn chunks_may_hit(chunks: &[u64; TAKEN_CHUNK_WORDS], at: usize, end: usize) -> bool {
+    if end <= at && at != usize::MAX {
+        return false;
+    }
+    let lo = at >> TAKEN_CHUNK_SHIFT;
+    let hi = (if end <= at { at } else { end - 1 }) >> TAKEN_CHUNK_SHIFT;
+    if hi - lo >= TAKEN_CHUNK_BITS - 1 {
+        return true;
+    }
+    for c in lo..=hi {
+        let idx = c & (TAKEN_CHUNK_BITS - 1);
+        if (chunks[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// The ranges the GPU owns, by start: (end, who made it the GPU's), paired
 /// with O(1)-maintained per-owner bounds published through a seqlock.
 struct OwnedTable {
@@ -155,6 +196,7 @@ struct OwnedTable {
     taken_count: usize,
     taken_min: usize,
     taken_max: usize,
+    taken_chunks: [u64; TAKEN_CHUNK_WORDS],
 }
 
 impl OwnedTable {
@@ -168,6 +210,19 @@ impl OwnedTable {
             taken_count: 0,
             taken_min: usize::MAX,
             taken_max: 0,
+            taken_chunks: [0; TAKEN_CHUNK_WORDS],
+        }
+    }
+
+    fn recompute_taken_chunks(&mut self) {
+        self.taken_chunks = [0; TAKEN_CHUNK_WORDS];
+        if self.taken_count == 0 {
+            return;
+        }
+        for (&start, &(end, owner)) in &self.map {
+            if owner == Owner::Taken {
+                set_chunk_bits(&mut self.taken_chunks, start, end);
+            }
         }
     }
 
@@ -179,6 +234,7 @@ impl OwnedTable {
         self.taken_count += 1;
         self.taken_min = self.taken_min.min(start);
         self.taken_max = self.taken_max.max(end);
+        set_chunk_bits(&mut self.taken_chunks, start, end);
         true
     }
 
@@ -214,6 +270,8 @@ impl OwnedTable {
                     .map_or(0, |(_, v)| v.0);
             }
         }
+        // Rebuild exact bitset from BTreeMap so aliased chunks across >2 GiB never false-clear.
+        self.recompute_taken_chunks();
         Some(end)
     }
 
@@ -225,6 +283,7 @@ impl OwnedTable {
         self.taken_count = 0;
         self.taken_min = usize::MAX;
         self.taken_max = 0;
+        self.taken_chunks = [0; TAKEN_CHUNK_WORDS];
         let mut prev_end = 0;
         for (&start, &(end, owner)) in &self.map {
             self.disjoint &= prev_end <= start && start < end;
@@ -239,6 +298,7 @@ impl OwnedTable {
                     self.taken_count += 1;
                     self.taken_min = self.taken_min.min(start);
                     self.taken_max = self.taken_max.max(end);
+                    set_chunk_bits(&mut self.taken_chunks, start, end);
                 }
             }
         }
@@ -253,6 +313,7 @@ struct OwnedSnapshot {
     taken_count: usize,
     taken_min: usize,
     taken_max: usize,
+    taken_chunks: [u64; TAKEN_CHUNK_WORDS],
 }
 
 /// Cache-line-isolated seqlock summary of [`OwnedTable`].
@@ -260,9 +321,7 @@ struct OwnedSnapshot {
 /// Writers hold `OwnedIndex::table.write()`, so publishers are strictly
 /// serialized. Readers take zero locks and zero atomic RMWs for the common
 /// cases (single alias pool, zero/single taken buffer, or any query outside
-/// the live pool/taken bounding boxes). An address inside a multi-entry
-/// span, an overlapping table, or a concurrent publish can require the
-/// exact `table.read()` lookup.
+/// the live pool/taken bounding boxes or 4 MiB taken-chunk bitset).
 #[repr(align(64))]
 struct OwnedFast {
     seq: AtomicU64,
@@ -273,6 +332,7 @@ struct OwnedFast {
     taken_count: AtomicUsize,
     taken_min: AtomicUsize,
     taken_max: AtomicUsize,
+    taken_chunks: [AtomicU64; TAKEN_CHUNK_WORDS],
 }
 
 impl OwnedFast {
@@ -286,6 +346,7 @@ impl OwnedFast {
             taken_count: AtomicUsize::new(0),
             taken_min: AtomicUsize::new(usize::MAX),
             taken_max: AtomicUsize::new(0),
+            taken_chunks: [const { AtomicU64::new(0) }; TAKEN_CHUNK_WORDS],
         }
     }
 
@@ -301,34 +362,41 @@ impl OwnedFast {
         self.taken_count.store(table.taken_count, Relaxed);
         self.taken_min.store(table.taken_min, Relaxed);
         self.taken_max.store(table.taken_max, Relaxed);
+        for (dst, &src) in self.taken_chunks.iter().zip(&table.taken_chunks) {
+            dst.store(src, Relaxed);
+        }
         self.seq.store(s.wrapping_add(2), Release);
     }
 
     #[inline]
     fn snapshot(&self) -> Option<OwnedSnapshot> {
-        let s1 = self.seq.load(Acquire);
-        if s1 & 1 != 0 {
-            return None;
+        for _ in 0..2 {
+            let s1 = self.seq.load(Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if !self.disjoint.load(Relaxed) {
+                return None;
+            }
+            let snap = OwnedSnapshot {
+                pool_count: self.pool_count.load(Relaxed),
+                pool_min: self.pool_min.load(Relaxed),
+                pool_max: self.pool_max.load(Relaxed),
+                taken_count: self.taken_count.load(Relaxed),
+                taken_min: self.taken_min.load(Relaxed),
+                taken_max: self.taken_max.load(Relaxed),
+                taken_chunks: std::array::from_fn(|i| self.taken_chunks[i].load(Relaxed)),
+            };
+            // Boehm (2012) §4: `fence(Acquire)` pairs with the writer's `fence(Release)`
+            // after the odd `seq` store so relaxed payload loads cannot sink past the
+            // re-check; `Acquire` on the final `seq` load strengthens the check cleanly.
+            fence(Acquire);
+            if self.seq.load(Acquire) == s1 {
+                return Some(snap);
+            }
         }
-        if !self.disjoint.load(Relaxed) {
-            return None;
-        }
-        let snap = OwnedSnapshot {
-            pool_count: self.pool_count.load(Relaxed),
-            pool_min: self.pool_min.load(Relaxed),
-            pool_max: self.pool_max.load(Relaxed),
-            taken_count: self.taken_count.load(Relaxed),
-            taken_min: self.taken_min.load(Relaxed),
-            taken_max: self.taken_max.load(Relaxed),
-        };
-        // Boehm (2012) §4: `fence(Acquire)` pairs with the writer's `fence(Release)`
-        // after the odd `seq` store so relaxed payload loads cannot sink past the
-        // re-check; `Acquire` on the final `seq` load strengthens the check cleanly.
-        fence(Acquire);
-        if self.seq.load(Acquire) != s1 {
-            return None;
-        }
-        Some(snap)
+        None
     }
 }
 
@@ -364,7 +432,10 @@ impl OwnedIndex {
                 return true;
             }
             let maybe_pool = snap.pool_count > 1 && snap.pool_min <= at && end <= snap.pool_max;
-            let maybe_taken = snap.taken_count > 1 && snap.taken_min <= at && end <= snap.taken_max;
+            let maybe_taken = snap.taken_count > 1
+                && snap.taken_min <= at
+                && end <= snap.taken_max
+                && chunks_may_hit(&snap.taken_chunks, at, end);
             if !maybe_pool && !maybe_taken {
                 return false;
             }
@@ -383,7 +454,10 @@ impl OwnedIndex {
                 return true;
             }
             let maybe_pool = snap.pool_count > 1 && snap.pool_min < end && at < snap.pool_max;
-            let maybe_taken = snap.taken_count > 1 && snap.taken_min < end && at < snap.taken_max;
+            let maybe_taken = snap.taken_count > 1
+                && snap.taken_min < end
+                && at < snap.taken_max
+                && chunks_may_hit(&snap.taken_chunks, at, end);
             if !maybe_pool && !maybe_taken {
                 return false;
             }
@@ -395,7 +469,10 @@ impl OwnedIndex {
     fn touches_taken(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
         if let Some(snap) = self.fast.snapshot() {
-            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+            if snap.taken_count == 0
+                || !(snap.taken_min < end && at < snap.taken_max)
+                || !chunks_may_hit(&snap.taken_chunks, at, end)
+            {
                 return false;
             }
             if snap.taken_count == 1 {
@@ -409,7 +486,10 @@ impl OwnedIndex {
     fn in_taken(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
         if let Some(snap) = self.fast.snapshot() {
-            if snap.taken_count == 0 || !(snap.taken_min <= at && end <= snap.taken_max) {
+            if snap.taken_count == 0
+                || !(snap.taken_min <= at && end <= snap.taken_max)
+                || !chunks_may_hit(&snap.taken_chunks, at, end)
+            {
                 return false;
             }
             if snap.taken_count == 1 {
@@ -873,20 +953,167 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     OWNED.taken_meeting(at, len)
 }
 
+/// Stack-allocated non-taken sub-intervals inside `[from, to)`, avoiding heap allocation on the common path.
+pub(crate) enum UntakenRuns {
+    Inline { runs: [(usize, usize); 8], len: usize },
+    Spill(Vec<(usize, usize)>),
+}
+
+impl UntakenRuns {
+    fn new() -> Self {
+        Self::Inline { runs: [(0, 0); 8], len: 0 }
+    }
+
+    fn push(&mut self, seg: (usize, usize)) {
+        if seg.0 >= seg.1 {
+            return;
+        }
+        match self {
+            Self::Inline { runs, len } if *len < runs.len() => {
+                runs[*len] = seg;
+                *len += 1;
+            }
+            Self::Inline { runs, len } => {
+                let mut v = Vec::with_capacity(*len + 4);
+                v.extend_from_slice(&runs[..*len]);
+                v.push(seg);
+                *self = Self::Spill(v);
+            }
+            Self::Spill(v) => v.push(seg),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Inline { runs, len } => &runs[..*len],
+            Self::Spill(v) => v.as_slice(),
+        }
+    }
+
+    fn sort_by_start(&mut self) {
+        match self {
+            Self::Inline { runs, len } if *len > 1 => {
+                runs[..*len].sort_unstable_by_key(|r| r.0);
+            }
+            Self::Spill(v) if v.len() > 1 => {
+                v.sort_unstable_by_key(|r| r.0);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn outside_taken_in(map: &BTreeMap<usize, (usize, Owner)>, from: usize, to: usize) -> UntakenRuns {
+    let mut hits = UntakenRuns::new();
+    for (t_start, t_end, owner) in meeting(map, from, to) {
+        if owner == Owner::Taken {
+            hits.push((t_start, t_end));
+        }
+    }
+    // `meeting` yields overlapping intervals in descending address order; sweep ascending.
+    hits.sort_by_start();
+    let mut out = UntakenRuns::new();
+    let mut cur = from;
+    for &(t_start, t_end) in hits.as_slice() {
+        if t_start > cur {
+            out.push((cur, t_start.min(to)));
+        }
+        cur = cur.max(t_end.min(to));
+        if cur >= to {
+            break;
+        }
+    }
+    if cur < to {
+        out.push((cur, to));
+    }
+    out
+}
+
+/// Returns disjoint `[seg_from, seg_to)` sub-intervals of `[from, to)` that do not
+/// overlap any `Owner::Taken` GPU buffer.
+pub(crate) fn outside_taken(from: usize, to: usize) -> UntakenRuns {
+    if from >= to {
+        return UntakenRuns::new();
+    }
+    if !touches_taken(from, to - from) {
+        let mut out = UntakenRuns::new();
+        out.push((from, to));
+        return out;
+    }
+    let table = OWNED.read();
+    outside_taken_in(&table.map, from, to)
+}
+
+fn clamp_around_taken_in(
+    map: &BTreeMap<usize, (usize, Owner)>,
+    req_start: usize,
+    req_end: usize,
+    win_start: usize,
+    win_len: usize,
+) -> Option<(usize, usize)> {
+    let win_end = win_start.checked_add(win_len)?;
+    if req_start >= req_end || win_start > req_start || req_end > win_end {
+        return None;
+    }
+    let mut lo = win_start;
+    let mut hi = win_end;
+    for (t_start, t_end, owner) in meeting(map, win_start, win_end) {
+        if owner != Owner::Taken {
+            continue;
+        }
+        if t_start < req_end && t_end > req_start {
+            return None;
+        }
+        if t_end <= req_start {
+            lo = lo.max(t_end);
+        } else if t_start >= req_end {
+            hi = hi.min(t_start);
+        }
+    }
+    if lo > req_start || hi < req_end {
+        return None;
+    }
+    for align in [64usize << 10, 4 << 10, 256, 16, 1] {
+        let mask = align - 1;
+        let aligned_lo = (lo.saturating_add(mask)) & !mask;
+        let aligned_hi = hi & !mask;
+        if aligned_lo <= req_start && aligned_hi >= req_end && aligned_hi > aligned_lo {
+            return Some((aligned_lo, aligned_hi - aligned_lo));
+        }
+    }
+    Some((lo, hi - lo))
+}
+
+/// Clamps `[win_start, win_start + win_len)` around any `Owner::Taken` buffers
+/// while preserving `[req_start, req_end)` and selecting the widest safe page alignment.
+pub(crate) fn clamp_around_taken(
+    req_start: usize,
+    req_end: usize,
+    win_start: usize,
+    win_len: usize,
+) -> Option<(usize, usize)> {
+    let table = OWNED.read();
+    clamp_around_taken_in(&table.map, req_start, req_end, win_start, win_len)
+}
+
 /// The buffer at `[start, start + len)` of the write-combined heap is the
 /// GPU's from now on (`crate::wcheap`). False, and nothing changes, if any
 /// of it is the GPU's already.
 pub(crate) fn take(start: usize, len: usize) -> bool {
     let Some(end) = start.checked_add(len).filter(|_| len > 0) else { return false };
-    let mut owned = OWNED.write();
-    if !owned.insert_taken(start, end) {
-        return false;
+    {
+        let mut owned = OWNED.write();
+        if !owned.insert_taken(start, end) {
+            return false;
+        }
+        TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
+        TAKEN_NOW[0].fetch_add(1, Relaxed);
+        TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
+        OWNED.fast.publish(&owned);
+        EVER_TAKEN.store(true, Relaxed);
     }
-    TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
-    TAKEN_NOW[0].fetch_add(1, Relaxed);
-    TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
-    OWNED.fast.publish(&owned);
-    EVER_TAKEN.store(true, Relaxed);
+    // Strictly after dropping `OWNED.write()` to avoid any lock inversion with `LOOSE`.
+    crate::shadow::evict_loose_overlapping(start as u64, len as u64);
     true
 }
 
@@ -1616,37 +1843,64 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
 /// start: reads, bytes; and per frame (taken by the frame lines).
 pub(crate) static STALE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// [`STALE`] by where in the layer the read was made.
-static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> =
-    std::sync::Mutex::new(Vec::new());
+const STALE_SLOT_COUNT: usize = 32;
+
+#[repr(align(64))]
+struct StaleSlot {
+    loc_ptr: AtomicUsize,
+    count: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl StaleSlot {
+    const fn new() -> Self {
+        Self {
+            loc_ptr: AtomicUsize::new(0),
+            count: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free per-reader `STALE` counters (`loc_ptr` stores `&'static Location<'static>`).
+static STALE_SLOTS: [StaleSlot; STALE_SLOT_COUNT] = [const { StaleSlot::new() }; STALE_SLOT_COUNT];
+static STALE_OVERFLOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn record_stale_slot(len: usize, from: &'static std::panic::Location<'static>) -> u64 {
+    let ptr = (from as *const std::panic::Location<'static>) as usize;
+    for slot in &STALE_SLOTS {
+        let cur = slot.loc_ptr.load(Acquire);
+        if cur == ptr {
+            slot.bytes.fetch_add(len as u64, Relaxed);
+            return slot.count.fetch_add(1, Relaxed) + 1;
+        }
+        if cur == 0
+            && slot.loc_ptr.compare_exchange(0, ptr, Release, Acquire).is_ok()
+        {
+            slot.bytes.fetch_add(len as u64, Relaxed);
+            return slot.count.fetch_add(1, Relaxed) + 1;
+        }
+        if slot.loc_ptr.load(Acquire) == ptr {
+            slot.bytes.fetch_add(len as u64, Relaxed);
+            return slot.count.fetch_add(1, Relaxed) + 1;
+        }
+    }
+    STALE_OVERFLOW[1].fetch_add(len as u64, Relaxed);
+    STALE_OVERFLOW[0].fetch_add(1, Relaxed) + 1
+}
 
 /// A read of title memory `[at, at + len)` made at `from` met a taken
 /// buffer ([`touches_taken`]): counted, and said as an error, a reader's
 /// first [`SAID_EACH`] one by one with the buffers met and the frame: what
 /// was read is not what the GPU holds, and whatever is made of it (a
-/// buffer's copy on the card, a compare) is wrong from there on. (Said
-/// once per reader as a warning, it stood unread at the second of the
-/// upscaler's level change in three runs.)
+/// buffer's copy on the card, a compare) is wrong from there on.
 #[cold]
 pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Location<'static>) {
     STALE[0].fetch_add(1, Relaxed);
     STALE[1].fetch_add(len as u64, Relaxed);
     STALE[2].fetch_add(1, Relaxed);
     STALE[3].fetch_add(len as u64, Relaxed);
-    let nth = {
-        let mut by = STALE_AT.lock().unwrap_or_else(|e| e.into_inner());
-        match by.iter_mut().find(|e| std::ptr::eq(e.0, from)) {
-            Some(e) => {
-                e.1 += 1;
-                e.2 += len as u64;
-                e.1
-            }
-            None => {
-                by.push((from, 1, len as u64));
-                1
-            }
-        }
-    };
+    let nth = record_stale_slot(len, from);
     if nth <= SAID_EACH || nth.is_power_of_two() {
         tracing::error!(
             at = format_args!("{at:#x}"),
@@ -1663,8 +1917,24 @@ pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Locat
 
 /// The stale reads by reader since the start, most bytes first.
 pub(crate) fn stale_readers() -> Vec<(String, u64, u64)> {
-    let by = STALE_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out: Vec<(String, u64, u64)> = by.iter().map(|e| (e.0.to_string(), e.1, e.2)).collect();
+    let mut out = Vec::new();
+    for slot in &STALE_SLOTS {
+        let ptr = slot.loc_ptr.load(Acquire);
+        if ptr == 0 {
+            continue;
+        }
+        // SAFETY: `ptr` was stored from a `'static` `Location<'static>`.
+        let loc = unsafe { &*(ptr as *const std::panic::Location<'static>) };
+        let count = slot.count.load(Relaxed);
+        let bytes = slot.bytes.load(Relaxed);
+        if count > 0 {
+            out.push((loc.to_string(), count, bytes));
+        }
+    }
+    let ov_count = STALE_OVERFLOW[0].load(Relaxed);
+    if ov_count > 0 {
+        out.push(("<overflow>".to_owned(), ov_count, STALE_OVERFLOW[1].load(Relaxed)));
+    }
     out.sort_by(|a, b| b.2.cmp(&a.2));
     out
 }
@@ -2305,5 +2575,61 @@ mod tests {
                 old_dt.as_secs_f64() / new_dt.as_secs_f64(),
             );
         }
+    }
+
+    #[test]
+    fn owned_fast_bitset_64bit_high_va_and_chunk_aliasing() {
+        let idx = OwnedIndex::new();
+        // Put two Taken buffers >2 GiB apart that alias the exact same 512-bit chunk slot:
+        // chunk 0x10 (64 MiB) and chunk 0x210 (2 GiB + 64 MiB).
+        let a = 0x10usize << TAKEN_CHUNK_SHIFT;
+        let b = 0x210usize << TAKEN_CHUNK_SHIFT;
+        {
+            let mut t = idx.write();
+            assert!(t.insert_taken(a, a + 0x1_0000));
+            assert!(t.insert_taken(b, b + 0x1_0000));
+            idx.fast.publish(&t);
+        }
+        assert!(idx.touches_taken(a, 0x1000));
+        assert!(idx.touches_taken(b, 0x1000));
+        // Unrelated chunk between them returns fast false.
+        assert!(!idx.touches_taken(0x80usize << TAKEN_CHUNK_SHIFT, 0x1000));
+
+        // Removing `a` must NOT clear the aliased chunk bit needed by `b`!
+        {
+            let mut t = idx.write();
+            assert!(t.remove_taken(a).is_some());
+            idx.fast.publish(&t);
+        }
+        assert!(!idx.touches_taken(a, 0x1000));
+        assert!(idx.touches_taken(b, 0x1000));
+    }
+
+    #[test]
+    fn outside_taken_and_clamp_around_taken_split_cleanly() {
+        let mut map = BTreeMap::new();
+        map.insert(0x410_0000, (0x412_0000, Owner::Taken));
+        map.insert(0x428_0000, (0x42A_0000, Owner::Taken));
+
+        let runs = outside_taken_in(&map, 0x400_0000, 0x440_0000);
+        assert_eq!(
+            runs.as_slice(),
+            &[
+                (0x400_0000, 0x410_0000),
+                (0x412_0000, 0x428_0000),
+                (0x42A_0000, 0x440_0000),
+            ]
+        );
+
+        // Request inside gap [0x418_0000, 0x419_0000) within 4 MiB [0x400_0000, 0x440_0000)
+        // must clamp tightly between 0x412_0000 and 0x428_0000.
+        let clamped = clamp_around_taken_in(&map, 0x418_0000, 0x419_0000, 0x400_0000, 0x40_0000);
+        assert_eq!(clamped, Some((0x412_0000, 0x428_0000 - 0x412_0000)));
+
+        // Request overlapping a Taken range returns None.
+        assert_eq!(
+            clamp_around_taken_in(&map, 0x411_0000, 0x413_0000, 0x400_0000, 0x40_0000),
+            None
+        );
     }
 }

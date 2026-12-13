@@ -3463,19 +3463,39 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
+    /// skipping any sub-intervals currently owned by the GPU (`Owner::Taken`).
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
-        self.card_changed(from - start, to - start);
-        to - from
+        if !crate::regions::touches_taken(from, to - from) {
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read(from, to);
+            // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+            let at = unsafe { self.data.add(from - start) };
+            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            self.card_changed(from - start, to - start);
+            return to - from;
+        }
+        let mut copied = 0;
+        for &(seg_from, seg_to) in crate::regions::outside_taken(from, to).as_slice() {
+            let seg_len = seg_to - seg_from;
+            if seg_len == 0 {
+                continue;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read(seg_from, seg_to);
+            let off = seg_from - start;
+            // SAFETY: `seg_from..seg_to` is within `[from, to)` and thus within `[start, end)`.
+            let at = unsafe { self.data.add(off) };
+            crate::host::copy_mapped(at, seg_from as *const u8, seg_len, false);
+            self.card_changed(off, seg_to - start);
+            copied += seg_len;
+        }
+        copied
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -5329,20 +5349,33 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// Evicts any loose window intersecting a newly taken GPU buffer `[at, at + len)`.
+/// Must NEVER be called while `regions::OWNED` write lock is held.
+pub(crate) fn evict_loose_overlapping(at: u64, len: u64) {
+    let Some(end) = at.checked_add(len).filter(|_| len > 0) else {
+        return;
+    };
+    let evicted: Vec<(u64, u64)> = {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .keys()
+            .copied()
+            .filter(|&(k, l)| k < end && k.saturating_add(l) > at)
+            .collect();
+        for key in &keys {
+            map.remove(key);
+        }
+        keys
+    };
+    for (k, l) in evicted {
+        crate::descriptor::stage::changed(k, k.saturating_add(l));
+    }
+}
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
-    // A window that would begin in the first 64 KiB, for an ask above it
-    // ([`NULL_PAGE`]): none either. One run refused every ask below
-    // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
-    // 4.6 ms): an ask at 0x10000 or a little above, outside every buffer,
-    // makes the 4 MiB window from 0 all the same. Such asks come from the
-    // directory of title memory by address (`crate::memory`), which makes
-    // a copy for a 64 KiB page a shader reached by a raw address (the
-    // structure builder's stages reached page 0x10000) and asks for the page's start
-    // without a length; on Wine 0x10000 holds a thread's stack ("a copy of
-    // title memory spans a guard page ... copy=0x0+0x400000 region=0x11000").
+    let (mut start, mut len) = window_of(address, end, WINDOW);
     if start < NULL_PAGE {
         drop(map);
         #[cfg(feature = "diagnostics")]
@@ -5363,6 +5396,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         note(shadow);
         return Some(shadow.clone());
     }
+    // Also reuse any clamped loose window that already encloses `[address, end)`.
+    if let Some((_, shadow)) = map
+        .range(..=(address, u64::MAX))
+        .rev()
+        .find(|&(&(k, l), _)| k <= address && k.saturating_add(l) >= end)
+    {
+        note(shadow);
+        return Some(shadow.clone());
+    }
     // Memory the GPU owns: a window of its own in the card's memory, kept
     // for the run. Outside buffers there it shows bytes no buffer's copy
     // shares (said once: no such ask is expected, the title's pool holds
@@ -5375,16 +5417,28 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
+    // Clamp the 4 MiB loose window around adjacent `Owner::Taken` buffers when
+    // clamping leaves at least 64 KiB enclosing `[address, end)`.
     if crate::regions::touches_taken(start as usize, len as usize) {
-        crate::regions::window_over_taken(
+        if let Some((cs, cl)) = crate::regions::clamp_around_taken(
             address as usize,
-            (end - address) as usize,
+            end as usize,
             start as usize,
             len as usize,
-            std::panic::Location::caller(),
-        );
+        ) && cl >= (64usize << 10)
+        {
+            start = cs as u64;
+            len = cl as u64;
+        }
+        if crate::regions::touches_taken(start as usize, len as usize) {
+            crate::regions::window_over_taken(
+                address as usize,
+                (end - address) as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
+        }
     }
     let shadow = Arc::new(window_mirror(start, len, false)?);
     #[cfg(feature = "diagnostics")]

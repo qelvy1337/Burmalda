@@ -4814,7 +4814,7 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
-const WHY_SYNC: usize = 2;
+pub(crate) const WHY_SYNC: usize = 2;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
@@ -14610,6 +14610,7 @@ impl Host {
                     {
                         post_refit(HWND(shown as *mut std::ffi::c_void));
                     }
+                    post_recover_focus();
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -15667,6 +15668,10 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             refit_borderless(HWND(hwnd));
             return true;
         }
+        if wparam == RECOVER_FOCUS {
+            recover_foreground_if_ours(HWND(hwnd));
+            return true;
+        }
         let is_borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let want_windowed = wparam == usize::from(ASKED_WINDOWED);
         if is_borderless == want_windowed {
@@ -15820,6 +15825,41 @@ static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// `WM_APP_BORDERLESS` parameter: fit an already borderless window again
 /// ([`refit_borderless`]).
 const REFIT: usize = 3;
+/// `WM_APP_BORDERLESS` parameter: restore foreground to the shown window only
+/// when foreground belongs to our process or became transiently null after reset.
+const RECOVER_FOCUS: usize = 4;
+
+fn recover_foreground_if_ours(window: HWND) {
+    // SAFETY: plain Win32 foreground/PID queries; never uses AttachThreadInput or steals from other processes.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == window {
+            return;
+        }
+        let mut fg_pid = 0u32;
+        if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        }
+        if fg.0.is_null() || fg_pid == std::process::id() {
+            let _ = SetForegroundWindow(window);
+        }
+    }
+}
+
+pub(crate) fn post_recover_focus() {
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    if shown != 0 {
+        // SAFETY: posts asynchronous message to our presentation window on its UI thread.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(shown as *mut std::ffi::c_void)),
+                WM_APP_BORDERLESS,
+                WPARAM(RECOVER_FOCUS),
+                LPARAM(0),
+            )
+        };
+    }
+}
 
 /// Fits `(sw, sh)` inside `(mw, mh)` preserving aspect ratio; returns `(ox, oy, w, h)`.
 /// Bars of at most 1% of the monitor's side are not kept: stretching that

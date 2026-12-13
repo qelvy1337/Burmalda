@@ -306,8 +306,8 @@ pub fn status() -> String {
     };
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
-    if !crate::dlss::on() {
-        return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
+    if !crate::dlss::active_upscaler() {
+        return "Needs a temporal upscaler (DLSS, FSR, or XeSS) active.".to_owned();
     }
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
@@ -516,8 +516,9 @@ struct Inputs {
 }
 
 /// A slot with no references outside the pool is safe to write again.
-/// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
-const COPY_SLOTS: usize = 12;
+/// Sized for record-ahead lists, submitted inputs, and tight VRAM budgets.
+const COPY_SLOTS: usize = 8;
+const MAX_PENDING: usize = 4;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 #[derive(Debug, PartialEq, Eq)]
@@ -697,7 +698,7 @@ fn pending_input(title_list: This, inputs: Option<Inputs>) {
     // A list recorded again without having been submitted, and lists the
     // title threw away.
     pending.retain(|(k, _)| *k != key);
-    if pending.len() >= 8 {
+    if pending.len() >= MAX_PENDING {
         pending.remove(0);
         UNSUBMITTED.fetch_add(1, Relaxed);
     }
@@ -1239,7 +1240,30 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
     }
 }
 
-/// Inputs gathered so far are let go: no present takes them.
+/// Clears pending/submitted inputs for a transient pause while trimming idle
+/// copy slots above 6 only on tight-budget GPUs.
+fn clear_pending_inputs() {
+    {
+        let mut pending = held(&PENDING);
+        pending.clear();
+        PENDING_ANY.store(false, Relaxed);
+        *held(&SUBMITTED) = None;
+    }
+    if crate::cardmem::tight_budget() {
+        let mut pool = held(&COPIES);
+        let mut total = pool.len();
+        pool.retain(|copies| {
+            if total > 6 && Arc::strong_count(copies) == 1 {
+                total -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+/// Inputs gathered so far and all pooled copy slots are let go when FG turns off.
 fn forget_inputs() {
     {
         let mut pending = held(&PENDING);
@@ -1247,7 +1271,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
         *held(&SUBMITTED) = None;
     }
-    held(&COPIES).retain(|copies| Arc::strong_count(copies) > 1);
+    held(&COPIES).clear();
 }
 
 /// Releases stopped FSR state only after its last submitted list finishes.
@@ -1389,6 +1413,7 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        clear_pending_inputs();
         false
     };
     if plain {
@@ -1577,16 +1602,20 @@ pub(crate) fn present(
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+static SL_STRETCHED: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
 
-/// Streamline's frame generation off, its resources kept.
+/// Streamline's frame generation off, draining in-flight GPU work before
+/// releasing its internal allocations and stretched HUD-less target.
 fn streamline_off() {
-    crate::streamline::dlssg(false, 1);
+    crate::host::settle_now(crate::host::WHY_SYNC);
+    crate::streamline::dlssg_release();
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
     if let Some(side) = held(&SL_SIDE).as_mut() {
         side.reap();
     }
+    *held(&SL_STRETCHED) = None;
     forget_inputs();
     *held(&SL_EARLIER) = None;
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
@@ -1596,8 +1625,7 @@ fn streamline_off() {
 /// stretched to the window: a render target of the window's size and
 /// format, in [`PICTURE_REST`] between uses, made again when either changes.
 fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
-    let mut made = held(&MADE);
+    let mut made = held(&SL_STRETCHED);
     if let Some((t, w, f)) = made.as_ref()
         && *w == window
         && *f == format.0
@@ -1672,6 +1700,7 @@ fn streamline_frame(
         counter.fetch_add(1, Relaxed);
         *earlier = None;
         crate::streamline::dlssg(false, count);
+        clear_pending_inputs();
         false
     };
     if plain {

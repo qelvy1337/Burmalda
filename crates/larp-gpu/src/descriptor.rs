@@ -1016,11 +1016,11 @@ pub(crate) fn views_kept() -> [u64; 8] {
 }
 
 impl View {
-    /// The resource objects the view names.
+    /// The distinct resource objects the view names.
     fn resources(&self) -> [usize; 2] {
         match *self {
             View::Shader(r, _) => [r, 0],
-            View::Unordered(r, counter, _) => [r, counter],
+            View::Unordered(r, counter, _) => [r, if counter == r { 0 } else { counter }],
             _ => [0, 0],
         }
     }
@@ -1561,6 +1561,90 @@ pub(crate) fn forget(resource: usize) {
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
+    }
+}
+
+/// Extracts the live title resource pointer from a serialized `RtvRecord` word slice.
+pub(crate) fn rtv_record_resource(words: &[u64]) -> Option<This> {
+    if words.len() * size_of::<u64>() < size_of::<RtvRecord>() {
+        return None;
+    }
+    // SAFETY: `words` is large enough for an `RtvRecord`.
+    let rec = unsafe { words.as_ptr().cast::<RtvRecord>().read_unaligned() };
+    (rec.tag == RTV_TAG && !rec.resource.is_null()).then_some(rec.resource)
+}
+
+/// A resolved [`View`] keeping any backing console resource objects pinned alive
+/// for the lifetime of this guard.
+pub(crate) struct PinnedView {
+    view: View,
+    _held: [Option<crate::resource::Held>; 2],
+}
+
+impl PinnedView {
+    pub(crate) fn view(&self) -> &View {
+        &self.view
+    }
+
+    pub(crate) fn into_view(self) -> View {
+        self.view
+    }
+}
+
+impl std::fmt::Debug for PinnedView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.view, f)
+    }
+}
+
+impl std::ops::Deref for PinnedView {
+    type Target = View;
+
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+
+/// Resolves record words `i` and `generation` and pins any referenced resource
+/// objects before releasing `VIEWS`. Dropping `Held` on rollback or normal drop
+/// occurs strictly outside `VIEWS`, eliminating `VIEWS` self-deadlocks.
+pub(crate) fn view_pinned(i: u32, generation: u32) -> Option<PinnedView> {
+    match generation >> KIND_SHIFT {
+        0 => {
+            let (view, raw, ok) = {
+                let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+                let (view, current) = views.list.get(i as usize)?;
+                if *current != generation {
+                    return None;
+                }
+                let mut raw = [None; 2];
+                let mut ok = true;
+                for (slot, r) in view.resources().into_iter().enumerate() {
+                    if r != 0 {
+                        let ptr = r as This;
+                        // SAFETY: `r` is unregistered from `VIEWS` before `Box::from_raw`.
+                        if unsafe { crate::object::add_ref_alive(ptr) } {
+                            raw[slot] = Some(ptr);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                (view.clone(), raw, ok)
+            };
+            // Wrap any pinned pointers into `Held` outside `VIEWS.read()` so
+            // dropping on rollback or normal drop never re-enters `VIEWS` while locked.
+            // SAFETY: every `Some(ptr)` in `raw` was just incremented via `add_ref_alive`.
+            let held = [
+                raw[0].map(|p| unsafe { crate::resource::Held::from_pinned(p) }),
+                raw[1].map(|p| unsafe { crate::resource::Held::from_pinned(p) }),
+            ];
+            ok.then_some(PinnedView { view, _held: held })
+        }
+        CONSTANT => Some(PinnedView { view: constant_of(i, generation), _held: [None, None] }),
+        PLACED | MIP => Some(PinnedView { view: placed_of(i, generation)?, _held: [None, None] }),
+        _ => None,
     }
 }
 
@@ -2160,5 +2244,95 @@ mod placed_view_tests {
         let expected = words_for(view.clone());
         let again = words_for(view);
         assert_eq!(again, expected);
+    }
+
+    #[test]
+    fn unordered_same_resource_and_counter_no_double_free() {
+        let r = crate::resource::new_test_resource(1);
+        let addr = r as usize;
+        let view = View::Unordered(addr, addr, Some([0; 10]));
+        assert_eq!(view.resources(), [addr, 0]);
+        let [i, generation] = words_for(view);
+        {
+            let pinned = view_pinned(i, generation).expect("resource alive");
+            assert_eq!(pinned.resources(), [addr, 0]);
+            // While `pinned` holds one extra ref, releasing title's ref keeps it alive (refs: 2 -> 1).
+            assert_eq!(crate::resource::test_release_resource(r), 1);
+            assert!(view_pinned(i, generation).is_some());
+        }
+        // Dropping `pinned` must free `r` cleanly (refs: 1 -> 0) and forget the entry,
+        // without underflowing or double-freeing a duplicate counter ref.
+        assert!(view_pinned(i, generation).is_none());
+    }
+
+    #[test]
+    fn view_pinned_rollback_last_ref_no_self_deadlock() {
+        let r1 = crate::resource::new_test_resource(1);
+        let r2 = crate::resource::new_test_resource(1);
+        let view = View::Unordered(r1 as usize, r2 as usize, Some([1; 10]));
+        let [i, generation] = words_for(view);
+        // Drop `r2`'s ref WITHOUT unlinking `r1` from `VIEWS` first? Even more directly:
+        // manually drop `r2` via `test_release_resource` while `r1` stays in `VIEWS`?
+        // Actually removing `r2` forgets entry `i`; what we want is `r2` ref == 0 while `VIEWS` still holds entry!
+        // Instead, hold a `PinnedView`, release `r1`'s title ref (only `pinned` holds `r1`),
+        // then call `view_pinned(i, generation)` concurrently OR verify dropping `PinnedView`
+        // outside `VIEWS.read()` triggers `unlink_before_drop -> forget` cleanly without deadlocking.
+        let pinned = view_pinned(i, generation).unwrap();
+        assert_eq!(crate::resource::test_release_resource(r1), 1);
+        // Simulate releasing `r2` on another ref while `pinned` drops last `r1` outside `VIEWS`:
+        assert_eq!(crate::resource::test_release_resource(r2), 1);
+        drop(pinned);
+        assert!(view_pinned(i, generation).is_none());
+    }
+
+    #[test]
+    fn kept_drop_null_for_detached_never_derefs_resource() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .expect("create scratch descriptor heap");
+        let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        // Point `View::Shader` / `View::Unordered` at an unmapped poison pointer:
+        // `null_for_detached` must create the D3D12 null views without reading `*r`.
+        let bogus = 0xDEAD_BEEF_0000_0008usize;
+        super::host::null_for_detached(&View::Shader(bogus, None), false, at);
+        super::host::null_for_detached(&View::Shader(bogus, Some([0; 10])), true, at);
+        super::host::null_for_detached(&View::Unordered(bogus, bogus, Some([0; 10])), true, at);
+        super::host::null_for_detached(&View::Unordered(bogus, bogus, None), false, at);
+    }
+
+    #[test]
+    fn concurrent_reset_view_pinned_stress() {
+        use std::sync::{Arc, Barrier};
+        for iter in 0..64 {
+            let r = crate::resource::new_test_resource(1);
+            let [i, generation] = words_for(View::Shader(r as usize, Some([iter as u32; 10])));
+            let barrier = Arc::new(Barrier::new(5));
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    let b = barrier.clone();
+                    s.spawn(move || {
+                        b.wait();
+                        for _ in 0..32 {
+                            if let Some(p) = view_pinned(i, generation) {
+                                let _ = p.view();
+                            }
+                        }
+                    });
+                }
+                barrier.wait();
+                crate::resource::test_release_resource(r);
+            });
+            assert!(view_pinned(i, generation).is_none());
+        }
     }
 }

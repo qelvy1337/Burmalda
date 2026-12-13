@@ -41,6 +41,10 @@ static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 /// Monotonic revision incremented on every live edit to `bindings.ini`.
 static CONFIG_REV: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn set_menu_open(open: bool) {
+    MENU_OPEN.store(open, Relaxed);
+}
+
 pub(crate) fn set_capturing_rebind(on: bool) {
     REBIND_CAPTURING.store(on, Release);
     REBIND_MOUSE_VK.store(0, Relaxed);
@@ -1571,7 +1575,7 @@ fn eval_pad(
     veh_context: bool,
 ) -> PadState {
     let in_world = ui == UiMode::None;
-    // Holding D-Pad Down opens the title's Quick Navigation / Camera overlay
+    // Holding D-Pad Down opens GTA VI's Quick Navigation / Camera overlay
     // (`CINEMATIC [Esc]`, `MARKERS [Tab][Q]`, `CAMERA 1/2/3 [Space]`); yield
     // Space handbrake and aircraft yaw/shoot overrides so overlay buttons work
     // natively in cars and aircraft while keeping W/S/A/D driving intact.
@@ -1964,10 +1968,10 @@ const SPRINT_TAP_OFF: Duration = Duration::from_millis(90);
 /// How the optional dedicated `Sprint` key behaves while moving (`SprintMode` in bindings.ini).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SprintMode {
-    /// A tapped over and over while moving (Standard layout full sprint).
+    /// A tapped over and over while moving (GTA Standard layout full sprint).
     #[default]
     TapA,
-    /// A held while moving (Standard layout jog / Hold-to-Sprint).
+    /// A held while moving (GTA Standard layout jog / Hold-to-Sprint).
     HoldA,
     /// Left stick clicked once as the player starts moving (Standard FPS preset; crouches on default layout).
     Click,
@@ -2082,6 +2086,13 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     let ui = crate::mouselook::ui_mode();
     if ui != UiMode::None {
         match message {
+            wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONUP => {
+                note_button(message, wparam);
+                super::menumouse::window_message(ui, hwnd, message, wparam, lparam);
+            }
             wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
                 // SAFETY: plain Win32 calls on the window's thread; a system cursor.
                 unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };

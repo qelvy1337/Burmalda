@@ -100,9 +100,14 @@ fn describe(mode: Mode) -> String {
 }
 
 /// The offset to add for `mode`, given the scene's width over the display's
-/// (`None`: upscaler off). Always finite.
+/// (`None`: upscaler off). Returns `0.0` at native scale (`>= dlss::NATIVE`)
+/// for `Auto` / `AutoSoft`. Always finite.
 pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
-    let log = |ratio: Option<f32>| ratio.filter(|r| r.is_finite() && *r > 0.0).map(f32::log2);
+    let log = |ratio: Option<f32>| {
+        ratio
+            .filter(|r| r.is_finite() && *r > 0.0 && *r < crate::dlss::NATIVE)
+            .map(f32::log2)
+    };
     let v = match mode {
         Mode::Off => 0.0,
         Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
@@ -133,7 +138,7 @@ enum Verdict {
 fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
+    let verdict = if reduction == 1 {
         Verdict::Comparison
     } else if reduction != 0 {
         Verdict::Reduction
@@ -206,16 +211,8 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
-/// The console decoder still applies its older DLSS-only offset. Recover
-/// the incoming bias before applying this module's policy.
-fn console_desc(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    let mut desc = crate::sampler::console(words);
-    desc.MipLODBias = f32::from_bits(words[11]);
-    desc
-}
-
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(console_desc(words))
+    adjust(crate::sampler::console(words))
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
@@ -261,7 +258,7 @@ mod tests {
         w[3] = 2; // linear mips
         w[10] = 1000.0f32.to_bits();
         words(&mut w);
-        console_desc(&w)
+        crate::sampler::console(&w)
     }
 
     #[test]
@@ -287,6 +284,11 @@ mod tests {
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1080.0)), -0.585));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1440.0)), -1.0));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -1.585));
+        // Native scale (>= 0.98) leaves auto / auto-soft at 0.0.
+        for ratio in [Some(1.0), Some(crate::dlss::NATIVE)] {
+            assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");
+            assert_eq!(offset(Mode::AutoSoft, ratio), 0.0, "{ratio:?}");
+        }
         // Without upscaler, or an unusable ratio: nothing.
         for ratio in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
             assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");
@@ -331,9 +333,13 @@ mod tests {
         kept(desc(|w| (w[11], w[3]) = (bias, 0)), Verdict::FlatLod);
         kept(desc(|w| (w[11], w[9], w[10]) = (bias, 3.0f32.to_bits(), 3.0f32.to_bits())), Verdict::FlatLod);
         kept(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 0)), Verdict::Point);
-        // Point magnification alone, or anisotropic, are biased.
+        // Point magnification alone, or anisotropic, or non-comparison filter
+        // carrying ComparisonFunc != NEVER are still biased.
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
+        let mut non_cmp_func = desc(|w| w[11] = bias);
+        non_cmp_func.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        assert_eq!(apply(non_cmp_func, -2.0).1, Verdict::Changed);
     }
 
     /// Off (the default) hands the description back as it came.

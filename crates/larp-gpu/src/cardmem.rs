@@ -225,10 +225,12 @@ pub fn texture_drop_placed() {
 
 /// The texture detail's line for the menu: empty when it takes effect.
 pub fn texture_drop_status() -> String {
-    if TEXTURE_DROP_PLACED.load(Relaxed) {
-        String::new()
-    } else {
+    if !TEXTURE_DROP_PLACED.load(Relaxed) {
         "not in effect: the title's band choice is not the layer's on this build".to_owned()
+    } else if texture_drop() == 0 && tight_budget() && crate::dlss::is_native() && crate::dlss::active_upscaler() {
+        "tight VRAM + native DLAA: consider setting Texture detail to -1 if paging occurs".to_owned()
+    } else {
+        String::new()
     }
 }
 
@@ -273,24 +275,42 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 
 /// The use the copies placed on the card may bring the card's to: four
 /// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
-/// past it is placed in the PC's memory, which costs reads over the bus;
-/// past the budget the system pages and the device is removed.
+/// [`UPSCALER_ROOM_UNDER`] with Ray Reconstruction, frame generation, or active
+/// native DLAA/FSR/XeSS upscaler on (`PASSTHROUGH` with FG off deducts 0 B).
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+    if upscaler && budget < UPSCALER_ROOM_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// Whether Ray Reconstruction, frame generation, or an active native temporal
+/// upscaler (DLSS/FSR/XeSS) is taking extra card memory ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    crate::rr::ready()
+        || crate::dlssfg::generated_each() > 0
+        || (crate::dlss::is_native() && crate::dlss::active_upscaler())
 }
 
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+}
+
+/// Active local DXGI VRAM budget in bytes, or `0` if unavailable.
+pub(crate) fn budget_bytes() -> u64 {
+    figures().map_or(0, |f| f.budget)
+}
+
+/// Whether alias-pool heaps and unpooled committed RTs/DSVs are promoted to
+/// `D3D12_RESIDENCY_PRIORITY_HIGH` (`LARP_RESIDENCY_ALIAS_POOL`, default on).
+pub(crate) fn residency_rt_high() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_RESIDENCY_ALIAS_POOL")
+            .is_none_or(|v| !matches!(v.to_str().map(str::trim), Some("0" | "false" | "FALSE" | "off" | "OFF")));
+        tracing::info!(on, "residency: RT/DSV heaps and committed targets at HIGH priority (LARP_RESIDENCY_ALIAS_POOL)");
+        on
+    })
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -314,22 +334,25 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
-/// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
-/// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
+/// Whether the card's budget is under [`TIGHT_UNDER`] (8 GB & 12 GB GPUs),
+/// independent of `LARP_ALIAS_SHARE`: used to pick `32 MiB` streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
 pub(crate) fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match TIGHT.get() {
         Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < TIGHT_UNDER)),
     }
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// (`13 GiB`: covers both 8 GB ~7.2 GiB and 12 GB ~11.3 GiB budgets, leaving
+/// 16 GB+ ~15.1 GiB unshared by default).
+pub(crate) const SHARE_UNDER: u64 = 13 << 30;
+/// Budget under which `texheap` drops block size from 64 MiB to 32 MiB.
+pub(crate) const TIGHT_UNDER: u64 = 13 << 30;
+/// Budget under which `placement_cap()` deducts [`UPSCALER_ROOM`] (8–16 GB).
+pub(crate) const UPSCALER_ROOM_UNDER: u64 = 17 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -431,10 +454,32 @@ mod tests {
 
     #[test]
     fn cards_with_room_place_as_before_with_the_upscaler_on() {
-        for budget in [SHARE_UNDER, 15 * GIB, 16 * GIB, 22 * GIB, 24 * GIB] {
+        for budget in [UPSCALER_ROOM_UNDER, 22 * GIB, 24 * GIB] {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
             assert_eq!(placement_cap(budget, false), budget / 10 * 8);
         }
+    }
+
+    #[test]
+    fn twelve_and_sixteen_gb_thresholds_work_and_passthrough_loses_zero() {
+        let twelve_gb_budget = 113 * GIB / 10;
+        let sixteen_gb_budget = 151 * GIB / 10;
+        assert!(twelve_gb_budget < SHARE_UNDER);
+        assert!(twelve_gb_budget < TIGHT_UNDER);
+        assert!(sixteen_gb_budget >= SHARE_UNDER);
+        assert!(sixteen_gb_budget >= TIGHT_UNDER);
+        assert!(sixteen_gb_budget < UPSCALER_ROOM_UNDER);
+        // Active temporal upscaler / FG deducts UPSCALER_ROOM on 12 GB & 16 GB.
+        assert_eq!(
+            placement_cap(twelve_gb_budget, false) - placement_cap(twelve_gb_budget, true),
+            UPSCALER_ROOM
+        );
+        assert_eq!(
+            placement_cap(sixteen_gb_budget, false) - placement_cap(sixteen_gb_budget, true),
+            UPSCALER_ROOM
+        );
+        // Passthrough (`upscaler = false`) keeps full 80% cap.
+        assert_eq!(placement_cap(twelve_gb_budget, false), twelve_gb_budget / 10 * 8);
     }
 
     #[test]

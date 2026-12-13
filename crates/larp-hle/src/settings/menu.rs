@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -104,6 +105,16 @@ struct Rebind {
     wait_release: bool,
 }
 
+const SWALLOW_TIMEOUT: Duration = Duration::from_millis(1000);
+const SWALLOW_CLOSE_KEYS: u32 = TOGGLE | BACK | CONFIRM;
+
+static MENU_OPEN_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Whether the F10 settings overlay is currently open (excludes transient post-close swallow).
+pub fn is_open() -> bool {
+    MENU_OPEN_FLAG.load(Ordering::Acquire)
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
@@ -122,8 +133,8 @@ pub(super) struct Menu {
     held: u32,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title gets nothing until all is let go.
-    swallow: bool,
+    /// Closed, and closing keys (`TOGGLE | BACK | CONFIRM`) are swallowed until released or deadline.
+    swallow_until: Option<Instant>,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
 }
@@ -174,11 +185,15 @@ pub fn input(held: u32, anything: bool) -> bool {
 /// The menu's share of a poll of the input: `held` actions, `anything` pressed,
 /// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
 /// Returns true if the title is to get no input from this poll.
-pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+pub fn input_with_keys(held: u32, _anything: bool, raw_vks: &[u8]) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    input_on_state(s, held, raw_vks)
+}
+
+fn input_on_state(s: &mut State, held: u32, raw_vks: &[u8]) -> bool {
 
     // While listening for a rebind, capture the next keyboard key or Mouse1..Mouse5 click.
     if s.menu.open
@@ -261,16 +276,20 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
-            s.menu.swallow = false;
+            MENU_OPEN_FLAG.store(true, Ordering::Release);
+            s.menu.swallow_until = None;
+            mnk::forget_buttons();
             show(s);
         }
         return true;
     }
     if !s.menu.open {
-        if s.menu.swallow && anything {
-            return true;
+        if let Some(deadline) = s.menu.swallow_until {
+            if (held & SWALLOW_CLOSE_KEYS) != 0 && Instant::now() < deadline {
+                return true;
+            }
+            s.menu.swallow_until = None;
         }
-        s.menu.swallow = false;
         return false;
     }
     let now = Instant::now();
@@ -298,13 +317,17 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 
 fn close(s: &mut State) {
     mnk::set_capturing_rebind(false);
+    mnk::set_menu_open(false);
+    mnk::forget_buttons();
+    crate::mouselook::mark_clip_dirty();
     s.menu.open = false;
+    MENU_OPEN_FLAG.store(false, Ordering::Release);
     s.menu.edit = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = true;
+    s.menu.swallow_until = Some(Instant::now() + SWALLOW_TIMEOUT);
     overlay::hide();
 }
 
@@ -717,7 +740,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             "Native PC actions",
             if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
             "now",
-            "Surgical native title controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+            "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
         ),
         ControlRow::WheelWeaponSwitch => (
             "Wheel weapon switch",
@@ -980,5 +1003,40 @@ mod tests {
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
         }
+    }
+
+    #[test]
+    fn post_close_swallow_ignores_unrelated_keys_and_expires_on_release_or_timeout() {
+        let mut s = State {
+            path: std::path::PathBuf::from("test-swallow.ini"),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            menu: Menu::default(),
+            auto_resolution: None,
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        s.menu.open = true;
+        MENU_OPEN_FLAG.store(true, Ordering::Release);
+        close(&mut s);
+        assert!(!is_open());
+        assert!(!mnk::menu_open());
+
+        // Closing key (e.g. Esc / BACK) still held right after close is swallowed without re-opening.
+        s.menu.held = BACK;
+        assert!(input_on_state(&mut s, BACK, &[0x1B]));
+        assert!(!is_open());
+
+        // Unrelated held keys (`anything == true`, e.g. W/Shift) must NOT stay swallowed.
+        assert!(!input_on_state(&mut s, 0, &[0x57, 0x10]));
+        assert!(s.menu.swallow_until.is_none());
+        assert!(!is_open());
+
+        // Expired swallow deadline releases even if the closing key is still held.
+        s.menu.swallow_until = Some(Instant::now() - Duration::from_millis(1));
+        s.menu.held = BACK;
+        assert!(!input_on_state(&mut s, BACK, &[0x1B]));
+        assert!(s.menu.swallow_until.is_none());
     }
 }

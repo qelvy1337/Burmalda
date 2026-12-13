@@ -1,4 +1,4 @@
-// Shared native HLSL 6.6 implementation for title foliage mesh shaders:
+// Shared native HLSL 6.6 implementation for GTA 6 foliage mesh shaders:
 //   - adc5c689b0552cc2.mesh.hlsl (rigid prop foliage, indirect meshlet list support)
 //   - 89a622617919c92a.mesh.hlsl (skinned 4-bone prop foliage)
 //

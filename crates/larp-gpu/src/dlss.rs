@@ -51,22 +51,57 @@ use windows::core::Interface;
 
 use crate::object::This;
 
-/// The title's upscaler is answered by DLSS or FSR where the host has one
-/// (checked when the title loads; with neither, the title keeps its own).
-/// `LARP_UPSCALER=off` leaves the title's own, unhooked.
+/// Whether `LARP_UPSCALER` is explicitly pinned to `off`/`0`/`passthrough`/`native`
+/// in the environment.
+pub fn env_passthrough() -> bool {
+    static PASSTHROUGH_ENV: OnceLock<bool> = OnceLock::new();
+    *PASSTHROUGH_ENV.get_or_init(|| {
+        std::env::var("LARP_UPSCALER").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "native" | "passthrough"
+            )
+        })
+    })
+}
+
+/// Whether `LARP_UPSCALER` is explicitly pinned to the title's unhooked Mode 6 TAAU.
+fn env_taau() -> bool {
+    static TAAU_ENV: OnceLock<bool> = OnceLock::new();
+    *TAAU_ENV.get_or_init(|| {
+        std::env::var("LARP_UPSCALER").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "taau" | "console")
+        })
+    })
+}
+
+/// Whether 1:1 native passthrough through Mode 7 is legal on the active console profile.
+pub fn passthrough_ready() -> bool {
+    crate::console::current() != crate::console::Console::SeriesS
+}
+
+/// The title's upscaler is answered through our FidelityFX hook (`DLSS`, `FSR`,
+/// `XeSS`, or `PASSTHROUGH` on Series X). `LARP_UPSCALER=taau` (or `off` on
+/// Series S) leaves the title's own Mode 6 TAAU unhooked.
 pub fn wanted() -> bool {
     // Title startup checks this before preparing either upscaler on the host device.
     crate::streamline::load_mfg_unlocker();
     crate::streamline::load_dlss_int8();
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    if env_taau() {
+        return false;
+    }
+    if env_passthrough() {
+        return passthrough_ready();
+    }
+    true
 }
 
-/// The upscalers: the title's own (TAA2), DLSS, FSR, XeSS.
+/// The upscalers: the title's own (Mode 6 TAAU), DLSS, FSR, XeSS, and 1:1 Native Passthrough (Mode 7).
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const XESS: u32 = 3;
+pub const PASSTHROUGH: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -80,7 +115,7 @@ static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
-static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
+static IS_NATIVE: AtomicBool = AtomicBool::new(false);
 
 /// Why DLSS, FSR and XeSS, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
@@ -108,6 +143,7 @@ fn ready(upscaler: u32) -> bool {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(),
         XESS => crate::xess::ready(),
+        PASSTHROUGH => passthrough_ready(),
         _ => true,
     }
 }
@@ -117,6 +153,7 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         XESS => "XeSS",
+        PASSTHROUGH => "Passthrough (1:1 Native)",
         _ => "the title's own",
     }
 }
@@ -158,13 +195,13 @@ fn asked_scale() -> f32 {
 
 /// A render-to-output ratio at or above this is native (DLAA): as
 /// [`perf_quality`] tells it.
-const NATIVE: f32 = 0.98;
+pub(crate) const NATIVE: f32 = 0.98;
 
-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
-/// number) for the default. From any thread, taken at the title's frame
-/// reset (module comment).
+/// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`], [`XESS`], or [`PASSTHROUGH`];
+/// `None` (or any other number) for the default. From any thread, taken at the
+/// title's frame reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS | PASSTHROUGH)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -226,6 +263,7 @@ pub fn status() -> String {
             DLSS => said.push("DLSS answers.".to_owned()),
             FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
             XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
+            PASSTHROUGH => said.push("1:1 Native Passthrough answers (Mode 7, No AA, 0 upscaler VRAM).".to_owned()),
             _ => {}
         },
     }
@@ -272,22 +310,72 @@ fn selection() -> u64 {
     }
 }
 
-/// DLSS or FSR answers as the title was last told, or as asked before it
-/// was told anything (for the settings menu).
-pub(crate) fn on() -> bool {
-    upscaler() != OWN
+/// A temporal upscaler (`DLSS`, `FSR`, or `XeSS`) answers as the title was last
+/// told, or as asked before it was told anything. False for `OWN` and `PASSTHROUGH`.
+pub fn active_upscaler() -> bool {
+    matches!(upscaler(), DLSS | FSR | XESS)
 }
 
-/// The DLSS render-to-output width ratio. Before the title sizes its targets,
-/// use the selected scale for samplers created during startup.
-pub(crate) fn render_ratio() -> Option<f32> {
-    let selected = selection();
-    if upscaler_of(selected) != DLSS {
-        return None;
+/// Whether 1:1 native Mode 7 passthrough (`PASSTHROUGH`) is selected.
+pub fn is_passthrough() -> bool {
+    upscaler() == PASSTHROUGH
+}
+
+/// Whether a temporal upscaler (`DLSS`, `FSR`, or `XeSS`) is active (for FG/sharpen/VRAM budgets).
+pub(crate) fn on() -> bool {
+    active_upscaler()
+}
+
+/// Whether exact native output resolution is active for upscaler rendering.
+pub(crate) fn is_native() -> bool {
+    IS_NATIVE.load(Relaxed)
+}
+
+/// Emits a one-shot VRAM advisory when 1:1 native passthrough exceeds safe VRAM tiers.
+fn warn_if_vram_tight(width: u32, height: u32) {
+    let budget = crate::cardmem::budget_bytes();
+    if budget == 0 || width == 0 || height == 0 {
+        return;
     }
-    let measured = RENDER_RATIO.load(Relaxed);
-    let ratio = f32::from_bits(if measured == 0 { selected as u32 } else { measured });
-    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+    let mib = budget >> 20;
+    if budget <= (9 << 30) && width >= 2560 {
+        static WARNED_8G: AtomicBool = AtomicBool::new(false);
+        if !WARNED_8G.swap(true, Relaxed) {
+            tracing::warn!(
+                width,
+                height,
+                vram_budget_mib = mib,
+                "passthrough: 1:1 native at {width}x{height} on {mib} MiB VRAM budget risks OOM/stutter; recommend 1080p or upscaler=dlss"
+            );
+        }
+    } else if budget <= (13 << 30) && width >= 3840 {
+        static WARNED_12G: AtomicBool = AtomicBool::new(false);
+        if !WARNED_12G.swap(true, Relaxed) {
+            tracing::warn!(
+                width,
+                height,
+                vram_budget_mib = mib,
+                "passthrough: 1:1 native at {width}x{height} on {mib} MiB VRAM budget nears 12 GB limit; recommend 1440p or upscaler=dlss (Quality)"
+            );
+        }
+    }
+}
+
+/// Whether `LARP_DLSS_EXACT_NATIVE` allows returning the exact output
+/// dimensions without snapping 1080 -> 1072 at native DLAA scale.
+fn exact_native() -> bool {
+    static EXACT: OnceLock<bool> = OnceLock::new();
+    *EXACT.get_or_init(|| match std::env::var("LARP_DLSS_EXACT_NATIVE").as_deref().map(str::trim) {
+        Ok(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => true,
+    })
+}
+
+/// Two-axis render-to-output ratio (minimum across width and height).
+fn two_axis_ratio(render: [u32; 2], output: [u32; 2]) -> f32 {
+    let rx = render[0] as f32 / output[0].max(1) as f32;
+    let ry = render[1] as f32 / output[1].max(1) as f32;
+    rx.min(ry)
 }
 
 /// The title's frame reset is about to set its output and render size, the
@@ -295,39 +383,72 @@ pub(crate) fn render_ratio() -> Option<f32> {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
-    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
-    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
+    let upscaler = upscaler_of(asked);
+    let temporal = wanted() && NOT_USED.get().is_none() && matches!(upscaler, DLSS | FSR | XESS);
+    let native = wanted() && NOT_USED.get().is_none() && (upscaler == PASSTHROUGH || (upscaler != OWN && f32::from_bits(asked as u32) >= NATIVE));
+    crate::mip_bias::set_scale(temporal.then(|| f32::from_bits(asked as u32)));
+    IS_NATIVE.store(native, Relaxed);
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
-        RENDER_RATIO.store(0, Relaxed);
+        crate::host::post_recover_focus();
         tracing::info!(
-            upscaler = name(upscaler_of(asked)),
+            upscaler = name(upscaler),
             scale = f32::from_bits(asked as u32),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
     }
 }
 
-/// DLSS or FSR answers in place of the title's own upscaler (for the
-/// detour of its pick): the layer answers the title's FidelityFX path.
+/// FidelityFX Mode 7 answers in place of the title's own Mode 6 TAAU:
+/// true for `DLSS`, `FSR`, `XeSS`, and `PASSTHROUGH` (Series X 1:1 native).
 pub fn answers() -> bool {
     upscaler_of(taken()) != OWN
 }
 
-/// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
-pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+fn render_size_for(upscaler: u32, scale_f32: f32, width: i32, height: i32, exact: bool) -> (i32, i32) {
+    if upscaler == PASSTHROUGH && width > 0 && height > 0 && width <= 4096 && height <= 4096 {
+        let w = if width % 8 == 0 { width } else { (width & !7).max(8) };
+        let h = if height % 8 == 0 { height } else { (height & !7).max(8) };
+        return (w, h);
+    }
+    if exact
+        && upscaler == DLSS
+        && scale_f32 >= NATIVE
+        && width > 0
+        && height > 0
+        && width <= 4096
+        && height <= 4096
+        && width % 8 == 0
+        && height % 8 == 0
+    {
+        return (width, height);
+    }
+    let scale = f64::from(scale_f32);
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    let render_width = side(width);
-    if width > 0 {
-        RENDER_RATIO.store((render_width as f32 / width as f32).to_bits(), Relaxed);
+    (side(width), side(height))
+}
+
+/// The render size on the path Mode 7 answers for an output of `width` x
+/// `height`: exact 1:1 output for [`PASSTHROUGH`], exact output for DLSS native
+/// when `exact_native()` holds and dimensions are 8-pixel aligned, otherwise
+/// snapped to [`GRID`].
+pub fn render_size(width: i32, height: i32) -> (i32, i32) {
+    let taken = taken();
+    let upscaler = upscaler_of(taken);
+    let scale_f32 = f32::from_bits(taken as u32);
+    let (rw, rh) = render_size_for(upscaler, scale_f32, width, height, exact_native());
+    if width > 0 && height > 0 {
+        IS_NATIVE.store(upscaler != OWN && (rw, rh) == (width, height), Relaxed);
+        if matches!(upscaler, DLSS | FSR | XESS) {
+            crate::mip_bias::set_scale(Some(two_axis_ratio([rw.max(0) as u32, rh.max(0) as u32], [width as u32, height as u32])));
+        } else {
+            crate::mip_bias::set_scale(None);
+        }
     }
-    (render_width, side(height))
+    (rw, rh)
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -873,6 +994,8 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
+    /// Made for 1:1 Native Passthrough (`PASSTHROUGH`): zero upscaler DLLs/VRAM.
+    passthrough: bool,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -990,6 +1113,11 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
+    let max_upscale: [u32; 2] = [read(desc, 0x1C), read(desc, 0x20)];
+    let passthrough = upscaler == PASSTHROUGH;
+    if passthrough {
+        warn_if_vram_tight(max_upscale[0], max_upscale[1]);
+    }
     let (fsr, xess, code) = match upscaler {
         FSR => {
             let (fsr, code) = crate::fsr::create(desc);
@@ -999,15 +1127,17 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
             let (xess, code) = crate::xess::create(desc);
             (None, Some(xess), code)
         }
+        PASSTHROUGH => (None, None, FFX_OK),
         _ => (None, None, FFX_OK),
     };
     let ctx = Context {
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
-        max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
+        max_upscale,
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        passthrough,
         fsr,
         xess,
     };
@@ -1064,10 +1194,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = if context.is_null() { std::ptr::null_mut() } else { unsafe { context.read() } };
+    let mut is_passthrough = is_passthrough();
     if !ctx.is_null() {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
+        is_passthrough = ctx.passthrough;
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
@@ -1090,8 +1222,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // Passthrough returns phase_count = 1 (never 0, which divides by zero in title).
+            let count = if is_passthrough {
+                1
+            } else {
+                (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32
+            };
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1103,6 +1239,14 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             let (x, y): (*mut f32, *mut f32) = (read(desc, 0x18), read(desc, 0x20));
             if count <= 0 || x.is_null() || y.is_null() {
                 return FFX_PARAMETER;
+            }
+            if is_passthrough {
+                // SAFETY: the title's out pointers.
+                unsafe {
+                    x.write(0.0);
+                    y.write(0.0);
+                }
+                return FFX_OK;
             }
             let i = index.rem_euclid(count) + 1;
             // SAFETY: the title's out pointers.
@@ -1152,19 +1296,17 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
-/// The perf-quality value for a render-to-output ratio. A size on the
-/// title's grid ([`GRID`]) lies a little to either side of its mode's
-/// ratio. Ultra Quality (0.77) is told as MaxQuality: NGX has a value for
-/// UltraQuality (4) but refuses to make a feature with it (0xBAD00010,
-/// for DLSS and Ray Reconstruction alike), and takes any render size up to
-/// the output's under MaxQuality.
-fn perf_quality(ratio: f32) -> i32 {
-    match ratio {
-        r if r >= NATIVE => 5, // DLAA
-        r if r >= 0.65 => 2,   // MaxQuality (0.667; Ultra Quality's 0.77 too)
-        r if r >= 0.57 => 1,   // Balanced (0.58)
-        r if r >= 0.49 => 0,   // MaxPerf (0.5)
-        _ => 3,                // UltraPerformance (0.333)
+/// The perf-quality value for render/output dimensions. DLAA (5) is strictly
+/// returned only when `render == output`; otherwise uses two-axis min ratio.
+fn perf_quality(render: [u32; 2], output: [u32; 2]) -> i32 {
+    if render == output {
+        return 5; // DLAA (strict 1:1 native)
+    }
+    match two_axis_ratio(render, output) {
+        r if r >= 0.65 => 2, // MaxQuality (0.667; Ultra Quality too)
+        r if r >= 0.57 => 1, // Balanced (0.58)
+        r if r >= 0.45 => 0, // MaxPerf (0.5)
+        _ => 3,              // UltraPerformance (0.333)
     }
 }
 
@@ -1188,7 +1330,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let quality = perf_quality(render, output);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1494,7 +1636,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
-    if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
+    if dispatch_flags != 0 && !ctx.passthrough && ctx.fsr.is_none() && ctx.xess.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
@@ -1503,8 +1645,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
-    if upscale[0] > 0 && render[0] > 0 {
-        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+    if upscale[0] > 0 && upscale[1] > 0 && render[0] > 0 && render[1] > 0 {
+        crate::mip_bias::set_scale(Some(two_axis_ratio(render, upscale)));
+        IS_NATIVE.store(render == upscale, Relaxed);
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1523,7 +1666,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
-                upscaler = if ctx.fsr.is_some() {
+                upscaler = if ctx.passthrough {
+                    "Passthrough (1:1 Native)"
+                } else if ctx.fsr.is_some() {
                     "FSR"
                 } else if ctx.xess.is_some() {
                     "XeSS"
@@ -1545,6 +1690,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    if ctx.passthrough {
+        return dispatch_passthrough(ctx, desc, title_list, color, depth, vectors, out, jitter, scale, render, upscale, reset);
+    }
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
@@ -1629,6 +1777,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let reactive = input(list, reactive);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
+        }
+        {
+            static LAST_DIAG: Mutex<Option<([u32; 2], [u32; 2], i32)>> = Mutex::new(None);
+            let pq = perf_quality(render, upscale);
+            let mut guard = LAST_DIAG.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard != Some((render, upscale, pq)) {
+                *guard = Some((render, upscale, pq));
+                tracing::info!(
+                    render = format_args!("{}x{}", render[0], render[1]),
+                    output = format_args!("{}x{}", upscale[0], upscale[1]),
+                    perf_quality = pq,
+                    mv_low_res = ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0,
+                    mv_jittered = ctx.flags & FFX_MV_JITTERED != 0,
+                    reactive_given = reactive.is_some(),
+                    pre_exposure = sanitize_pre_exposure(pre_exposure),
+                    "DLSS: active dispatch inputs"
+                );
+            }
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
@@ -1768,6 +1934,246 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     code
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormatFamily {
+    R16G16B16A16,
+    R10G10B10A2,
+    R8G8B8A8,
+    B8G8R8A8,
+    R32G32B32A32,
+}
+
+fn format_family(fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> Option<FormatFamily> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match fmt {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R16G16B16A16_SINT => Some(FormatFamily::R16G16B16A16),
+        DXGI_FORMAT_R10G10B10A2_TYPELESS
+        | DXGI_FORMAT_R10G10B10A2_UNORM
+        | DXGI_FORMAT_R10G10B10A2_UINT => Some(FormatFamily::R10G10B10A2),
+        DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        | DXGI_FORMAT_R8G8B8A8_UINT
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R8G8B8A8_SINT => Some(FormatFamily::R8G8B8A8),
+        DXGI_FORMAT_B8G8R8A8_TYPELESS
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(FormatFamily::B8G8R8A8),
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+        | DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32B32A32_SINT => Some(FormatFamily::R32G32B32A32),
+        _ => None,
+    }
+}
+
+pub(crate) fn formats_copy_compatible(
+    a: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    b: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> bool {
+    a == b || (format_family(a).is_some() && format_family(a) == format_family(b))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_passthrough(
+    ctx: &Context,
+    desc: *const u8,
+    title_list: This,
+    title_color: This,
+    title_depth: This,
+    title_vectors: This,
+    title_out: This,
+    jitter: [f32; 2],
+    scale: [f32; 2],
+    render: [u32; 2],
+    upscale: [u32; 2],
+    reset: bool,
+) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BOX, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    };
+    if jitter[0].abs() > 1e-6 || jitter[1].abs() > 1e-6 {
+        static JITTER_WARN: AtomicBool = AtomicBool::new(false);
+        if !JITTER_WARN.swap(true, Relaxed) {
+            tracing::warn!(
+                jx = jitter[0],
+                jy = jitter[1],
+                "passthrough: unexpected non-zero camera jitter reported by title (said once)"
+            );
+        }
+    }
+    let _dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    let mut code = FFX_ERROR;
+    let mut ran = false;
+    crate::list::with_state(title_list, |list, _state| {
+        ran = true;
+        let color_ok = input_resource(list, title_color).is_some();
+        let out_ok = output_resource(list, title_out).is_some();
+        let (Some((color_copy, _)), Some((out_copy, _))) = (
+            color_ok.then(|| crate::resource::host_side(title_color)).flatten(),
+            out_ok.then(|| crate::resource::host_side(title_out)).flatten(),
+        ) else {
+            SKIPPED.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    colour = color_ok,
+                    output = out_ok,
+                    "passthrough: a dispatch recorded nothing; missing host copy (said once)"
+                );
+            }
+            return;
+        };
+        if color_copy.texture.as_raw() == out_copy.texture.as_raw() {
+            code = FFX_OK;
+            return;
+        }
+        // SAFETY: live host D3D12 resources held by `color_copy` and `out_copy`.
+        let (src_desc, dst_desc) = unsafe { (color_copy.texture.GetDesc(), out_copy.texture.GetDesc()) };
+        let copy_w = render[0].min(src_desc.Width as u32).min(dst_desc.Width as u32);
+        let copy_h = render[1].min(src_desc.Height).min(dst_desc.Height);
+        if copy_w == 0 || copy_h == 0 || !formats_copy_compatible(src_desc.Format, dst_desc.Format) {
+            static FMT_WARN: AtomicBool = AtomicBool::new(false);
+            if !FMT_WARN.swap(true, Relaxed) {
+                tracing::warn!(
+                    src_fmt = src_desc.Format.0,
+                    dst_fmt = dst_desc.Format.0,
+                    copy_w,
+                    copy_h,
+                    "passthrough: incompatible dimensions or formats for copy (said once)"
+                );
+            }
+            code = FFX_OK;
+            return;
+        }
+        let tier1 = src_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && dst_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && src_desc.Width == dst_desc.Width
+            && src_desc.Height == dst_desc.Height
+            && src_desc.DepthOrArraySize == dst_desc.DepthOrArraySize
+            && src_desc.MipLevels == dst_desc.MipLevels
+            && src_desc.SampleDesc.Count == dst_desc.SampleDesc.Count
+            && src_desc.SampleDesc.Quality == dst_desc.SampleDesc.Quality
+            && copy_w == src_desc.Width as u32
+            && copy_h == src_desc.Height;
+        if !tier1 && (src_desc.SampleDesc.Count != 1 || dst_desc.SampleDesc.Count != 1) {
+            static MSAA_WARN: AtomicBool = AtomicBool::new(false);
+            if !MSAA_WARN.swap(true, Relaxed) {
+                tracing::warn!(
+                    src_samples = src_desc.SampleDesc.Count,
+                    dst_samples = dst_desc.SampleDesc.Count,
+                    "passthrough: mismatched MSAA sample counts cannot use CopyTextureRegion (said once)"
+                );
+            }
+            code = FFX_OK;
+            return;
+        }
+        let mut enter = Vec::new();
+        let mut exit = Vec::new();
+        let mut push_barriers = |copy: &Arc<crate::resource::HostTexture>, fallback_layout: u32, access: u32| {
+            let [mips, slices, planes] = copy.shape();
+            let total = if tier1 {
+                mips.saturating_mul(slices).saturating_mul(planes).max(1)
+            } else {
+                1
+            };
+            for sub in 0..total {
+                let layout = list.layout_of_now(copy, sub).unwrap_or(fallback_layout);
+                if crate::barriers::holds(layout, access) {
+                    continue;
+                }
+                let range = if tier1 && total == 1 {
+                    [u32::MAX, 0, 0, 0, 0, 0]
+                } else {
+                    [sub, 0, 0, 0, 0, 0]
+                };
+                let [to, mut back] = crate::barriers::around(&copy.texture, range, layout, access);
+                if layout == crate::barriers::LAYOUT_UNDEFINED {
+                    back.sync[1] = crate::barriers::SYNC_ALL;
+                    back.access[1] = crate::barriers::ACCESS_COMMON;
+                    back.layout[1] = fallback_layout;
+                }
+                enter.push(to);
+                exit.push(back);
+            }
+        };
+        push_barriers(&color_copy, crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_SOURCE);
+        push_barriers(&out_copy, crate::barriers::LAYOUT_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_DEST);
+
+        crate::cardzones::own(list, "layer: Passthrough 1:1 Native");
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
+        crate::barriers::record_textures(&list.list, &enter);
+        if tier1 {
+            // SAFETY: open command list, live textures with matching full dimensions and compatible formats.
+            unsafe { list.list.CopyResource(&out_copy.texture, &color_copy.texture) };
+        } else {
+            let src_box = D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: copy_w,
+                bottom: copy_h,
+                back: 1,
+            };
+            // SAFETY: open command list, subresource 0 on both non-MSAA textures, clipped box within bounds.
+            unsafe {
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&out_copy.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&color_copy.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
+            }
+        }
+        crate::barriers::record_textures(&list.list, &exit);
+        crate::texture::host_written(title_out);
+        if crate::dlssfg::generated_each() > 0 {
+            crate::dlssfg::dispatched(
+                list,
+                title_list,
+                &crate::dlssfg::Dispatched {
+                    depth: title_depth,
+                    vectors: title_vectors,
+                    render,
+                    upscale,
+                    vectors_scale: scale,
+                    jitter,
+                    reset,
+                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                    fov: read(desc, 0x1A4),
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                },
+            );
+        }
+        code = FFX_OK;
+    });
+    if !ran {
+        SKIPPED.fetch_add(1, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                list = format_args!("{:#x}", title_list as usize),
+                "passthrough: a dispatch recorded nothing; no host list (said once)"
+            );
+        }
+    }
+    code
+}
+
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.
 unsafe impl Send for Feature {}
 // SAFETY: as above.
@@ -1813,7 +2219,13 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{perf_quality, sanitize_pre_exposure};
+    use super::{
+        Context, DLSS, FFX_OK, GRID, NATIVE, OWN, PASSTHROUGH, QUERY_JITTER_OFFSET, QUERY_PHASE_COUNT,
+        formats_copy_compatible, perf_quality, query, render_size_for, sanitize_pre_exposure,
+    };
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn sanitize_pre_exposure_guards_non_finite_and_non_positive() {
@@ -1828,6 +2240,127 @@ mod tests {
         assert_eq!(sanitize_pre_exposure(4.0), 4.0);
     }
 
+    #[test]
+    fn exact_native_avoids_1072_snap_and_respects_guards() {
+        assert_eq!(render_size_for(DLSS, 1.0, 1920, 1080, true), (1920, 1080));
+        assert_eq!(render_size_for(DLSS, NATIVE, 1920, 1080, true), (1920, 1080));
+        // Opt-out falls back to 16-line grid (1072).
+        assert_eq!(render_size_for(DLSS, 1.0, 1920, 1080, false), (1920, 1072));
+        // Non-native scales still snap to grid.
+        assert_eq!(render_size_for(DLSS, 2.0 / 3.0, 1920, 1080, true), (1280, 720));
+        // Non-div-8 or >4096 falls back to grid.
+        assert_eq!(render_size_for(DLSS, 1.0, 1924, 1080, true), (1924 / GRID * GRID, 1072));
+        assert_eq!(render_size_for(DLSS, 1.0, 5120, 1440, true), (5120 / GRID * GRID, 1440));
+        // Non-DLSS keeps grid behavior.
+        assert_eq!(render_size_for(OWN, 1.0, 1920, 1080, true), (1920, 1072));
+    }
+
+    #[test]
+    fn passthrough_render_size_exact_no_snap_and_ignores_scale() {
+        for scale in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+            for exact in [false, true] {
+                assert_eq!(render_size_for(PASSTHROUGH, scale, 1920, 1080, exact), (1920, 1080));
+                assert_eq!(render_size_for(PASSTHROUGH, scale, 2560, 1440, exact), (2560, 1440));
+                assert_eq!(render_size_for(PASSTHROUGH, scale, 3840, 2160, exact), (3840, 2160));
+                assert_eq!(render_size_for(PASSTHROUGH, scale, 1664, 936, exact), (1664, 936));
+            }
+        }
+    }
+
+    #[test]
+    fn passthrough_query_returns_phase_count_1_and_zero_jitter() {
+        let mut ctx = Box::new(Context {
+            flags: 0,
+            max_render: [1920, 1080],
+            max_upscale: [1920, 1080],
+            feature: Mutex::default(),
+            rr_feature: Mutex::default(),
+            dispatches: AtomicU64::new(0),
+            passthrough: true,
+            fsr: None,
+            xess: None,
+        });
+        let mut ctx_ptr: *mut c_void = (&raw mut *ctx).cast();
+
+        #[repr(C)]
+        struct PhaseDesc {
+            kind: u64,
+            next: usize,
+            render: u32,
+            display: u32,
+            out: *mut i32,
+        }
+        let mut phase = -1i32;
+        let mut pdesc = PhaseDesc {
+            kind: QUERY_PHASE_COUNT,
+            next: 0,
+            render: 1920,
+            display: 1920,
+            out: &raw mut phase,
+        };
+        assert_eq!(query(&raw mut ctx_ptr, (&raw mut pdesc).cast()), FFX_OK);
+        assert_eq!(phase, 1);
+
+        #[repr(C)]
+        struct JitterDesc {
+            kind: u64,
+            next: usize,
+            index: i32,
+            count: i32,
+            x: *mut f32,
+            y: *mut f32,
+        }
+        for idx in 0..16 {
+            let (mut jx, mut jy) = (1.25f32, -0.75f32);
+            let mut jdesc = JitterDesc {
+                kind: QUERY_JITTER_OFFSET,
+                next: 0,
+                index: idx,
+                count: phase,
+                x: &raw mut jx,
+                y: &raw mut jy,
+            };
+            assert_eq!(query(&raw mut ctx_ptr, (&raw mut jdesc).cast()), FFX_OK);
+            assert_eq!(jx, 0.0);
+            assert_eq!(jy, 0.0);
+        }
+    }
+
+    #[test]
+    fn formats_copy_compatible_matrix() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert!(formats_copy_compatible(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS
+        ));
+        assert!(formats_copy_compatible(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        ));
+        assert!(formats_copy_compatible(
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            DXGI_FORMAT_R11G11B10_FLOAT
+        ));
+        assert!(!formats_copy_compatible(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R11G11B10_FLOAT
+        ));
+        assert!(!formats_copy_compatible(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        ));
+    }
+
+    #[test]
+    fn perf_quality_is_strictly_two_axis() {
+        assert_eq!(perf_quality([1920, 1080], [1920, 1080]), 5);
+        assert_eq!(perf_quality([1920, 1072], [1920, 1080]), 2);
+        assert_eq!(perf_quality([1280, 720], [1920, 1080]), 2);
+        assert_eq!(perf_quality([1120, 624], [1920, 1080]), 1);
+        assert_eq!(perf_quality([960, 544], [1920, 1080]), 0);
+        assert_eq!(perf_quality([640, 368], [1920, 1080]), 3);
+    }
+
     /// Each mode's render width on the title's grid, at the common output
     /// widths, gives that mode's perf-quality value.
     #[test]
@@ -1835,9 +2368,13 @@ mod tests {
         let modes = [(1.0, 5), (0.77, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
         for output in [1280, 1920, 2560, 3440, 3840] {
             for (scale, expected) in modes {
+                if scale >= 0.98 {
+                    assert_eq!(perf_quality([output as u32, 1080], [output as u32, 1080]), expected);
+                    continue;
+                }
                 let lines = (f64::from(output) * scale / 16.0 + 0.5).floor() as i32;
                 let width = lines.min(output / 16).max(1) * 16;
-                assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
+                assert_eq!(perf_quality([width as u32, width as u32], [output as u32, output as u32]), expected, "{output} at {scale}");
             }
         }
     }

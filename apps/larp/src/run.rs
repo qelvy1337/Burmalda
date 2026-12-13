@@ -301,6 +301,9 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Host DLLs named in `VICTORY_LOAD_DLLS` (e.g. VIrage's ScriptHook VI) are
+    // notified of the mapped title before any title code runs.
+    load_host_dlls(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
@@ -309,6 +312,71 @@ pub fn run(
     println!("title exited with {code}");
     Ok(())
 }
+
+/// `VICTORY_LOAD_DLLS=<path>;<path>` loads each host DLL and calls its
+/// `victory_on_title_mapped(&TitleInfo)` export, if present. A DLL that fails
+/// to load, lacks that export, or returns nonzero is logged and skipped; the
+/// title runs on.
+#[cfg(windows)]
+fn load_host_dlls(base: usize, size: u64, exe: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct TitleInfo {
+        struct_size: u32,
+        version: u32,
+        image_base: *mut core::ffi::c_void,
+        image_size: u64,
+        exe_path: *const u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+    }
+    let Ok(list) = std::env::var("VICTORY_LOAD_DLLS") else {
+        return;
+    };
+    if list.trim().is_empty() {
+        return;
+    }
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
+    // Kept for the whole run: the DLL may hold on to the path.
+    let exe_w: &'static [u16] = Vec::leak(wide(exe.as_os_str()));
+    for path in list.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let path_w = wide(std::ffi::OsStr::new(path));
+        // SAFETY: a NUL-terminated UTF-16 path; the module stays loaded for the run.
+        let module = unsafe { LoadLibraryW(path_w.as_ptr()) };
+        if module.is_null() {
+            let err = std::io::Error::last_os_error();
+            tracing::warn!(host_dll = path, %err, "host dll not loaded");
+            eprintln!("Burmalda: host dll {path}: not loaded ({err})");
+            continue;
+        }
+        // SAFETY: a NUL-terminated ASCII name and a loaded module.
+        let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
+        if entry.is_null() {
+            tracing::info!(host_dll = path, "host dll loaded (no victory_on_title_mapped export)");
+            eprintln!("Burmalda: host dll {path}: loaded, no victory_on_title_mapped export");
+            continue;
+        }
+        let info = TitleInfo {
+            struct_size: std::mem::size_of::<TitleInfo>() as u32,
+            version: 1,
+            image_base: base as *mut _,
+            image_size: size,
+            exe_path: exe_w.as_ptr(),
+        };
+        // SAFETY: the export's documented signature (`load_host_dlls.patch`); `info` outlives the call.
+        let entry: unsafe extern "C" fn(*const TitleInfo) -> i32 = unsafe { std::mem::transmute(entry) };
+        let rc = unsafe { entry(&info) };
+        tracing::info!(host_dll = path, rc, "host dll victory_on_title_mapped");
+        eprintln!("Burmalda: host dll {path}: victory_on_title_mapped returned {rc}");
+    }
+}
+
+#[cfg(not(windows))]
+fn load_host_dlls(_base: usize, _size: u64, _exe: &Path) {}
 
 /// The title's calls into the console's ray-tracing structure builder
 /// (`XboxBvhBuilder.dll`) go to `larp_gpu::bvh`, which answers the prebuild with the host's
@@ -385,20 +453,26 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
         return Ok(false);
     }
     // Each upscaler readied by itself: one missing leaves the other.
-    let mut ready = false;
-    for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
-        (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
-        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
-    ] {
-        match prepared {
-            Ok(line) => {
-                println!("dlss           {name}: {line}");
-                ready = true;
-            }
-            Err(why) => {
-                println!("dlss           {name} not there: {why}");
-                dlss::missing(upscaler, &why);
+    // If LARP_UPSCALER=off/passthrough on Series X, skip loading external upscaler
+    // DLLs cleanly (`0 DLLs, 0 upscaler VRAM`).
+    let mut ready = dlss::passthrough_ready();
+    if dlss::env_passthrough() {
+        println!("dlss           Passthrough (1:1 Native, No AA): 0 upscaler DLLs loaded");
+    } else {
+        for (upscaler, name, prepared) in [
+            (dlss::DLSS, "DLSS", dlss::prepare()),
+            (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
+            (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
+        ] {
+            match prepared {
+                Ok(line) => {
+                    println!("dlss           {name}: {line}");
+                    ready = true;
+                }
+                Err(why) => {
+                    println!("dlss           {name} not there: {why}");
+                    dlss::missing(upscaler, &why);
+                }
             }
         }
     }

@@ -130,7 +130,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
+use super::{KIND_SHIFT, MIP, PLACED, PinnedView, Record, View, view_at, view_pinned};
 use crate::object::This;
 
 /// Slots a thread takes from the region at a time.
@@ -931,6 +931,9 @@ pub(crate) struct Kept {
     /// It views a texture (`super::host::is_texture_view`), found at its
     /// making: a bind asks it of every entry it takes.
     is_texture: bool,
+    /// Whether dropping to a null view requires a buffer UAV/SRV (`null_for_detached`),
+    /// captured while `view`'s backing resources were pinned alive.
+    is_buffer: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
 }
@@ -944,7 +947,7 @@ impl Drop for Kept {
         if self.staged.resource.is_some()
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
+            super::host::null_for_detached(&self.view, self.is_buffer, cpu(heap, self.staged.slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
         }
     }
@@ -1737,11 +1740,11 @@ fn take_kept(i: u32, generation: u32) -> Got {
     let now = now();
     let Some((page, e)) = TABLE.entry_with_page(i) else {
         // Past the table: made at a single slot of the list's.
-        return match view_at(i, generation) {
-            Some(view) if is_other(&view) => Got::Other(view),
+        return match view_pinned(i, generation) {
+            Some(view) if is_other(&view) => Got::Other(view.into_view()),
             Some(view) => {
                 count(N::Direct);
-                Got::Direct(view)
+                Got::Direct(view.into_view())
             }
             None => Got::Gone,
         };
@@ -1757,12 +1760,12 @@ fn take_kept(i: u32, generation: u32) -> Got {
         touch(&e.used, now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
-    let Some(view) = view_at(i, generation) else {
+    let Some(view) = view_pinned(i, generation) else {
         count(N::Gone);
         return Got::Gone;
     };
     if is_other(&view) {
-        return Got::Other(view);
+        return Got::Other(view.into_view());
     }
     let kept = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
         Ok(kept) => kept,
@@ -1840,7 +1843,7 @@ fn take_entry_decoded(r: &Record, decoded: &DecodedCarried, make: bool) -> Got {
     if !make {
         return Got::Gone;
     }
-    let Some(view) = view_at(r.i, r.generation) else {
+    let Some(view) = view_pinned(r.i, r.generation) else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -1914,12 +1917,12 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         }
         // Made again in another slot if a change met it (the old one stays
         // its set's until the set goes).
-        let view = view_at(i, generation)?;
+        let view = view_pinned(i, generation)?;
         let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
-        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+        if !matches!(&*view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
             return None;
         }
-        Some(match m.frame(heap, view, range) {
+        Some(match m.frame(heap, view.into_view(), range) {
             Ok((framed, _)) => {
                 count(N::FallbackMade);
                 let taken = Taken::framed(Arc::as_ptr(&framed), Found::Fallback, true);
@@ -1964,7 +1967,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     if !make {
         return Got::Gone;
     }
-    let Some(view) = view_at(i, generation) else {
+    let Some(view) = view_pinned(i, generation) else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -2004,14 +2007,14 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
 
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot.
-fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
+fn make_kept(view: PinnedView, key: u64) -> Result<Arc<Kept>, Got> {
     let Some(heap) = heap() else {
         count(N::Direct);
-        return Err(Got::Direct(view));
+        return Err(Got::Direct(view.into_view()));
     };
     let Some(slot) = with_mine(|m| m.slot(heap)) else {
         count(N::Direct);
-        return Err(Got::Direct(view));
+        return Err(Got::Direct(view.into_view()));
     };
     let at = cpu(heap, slot);
     // Before the making: a change it does not see comes after.
@@ -2023,8 +2026,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         crate::nullviews::path(crate::nullviews::PATH_LIST);
     }
     let range = range(&view);
-    let placed = matches!(view, View::Placed(..));
-    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
+    let placed = matches!(&*view, View::Placed(..));
+    let buffer = range.is_some() && !matches!(&*view, View::Placed(false, resource, _) if resource[0] != BUFFER);
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts, and for buffer views the already-resolved
     // host copy (avoids a duplicate `shadow::found` table lookup).
@@ -2047,7 +2050,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         None => {
             with_mine(|m| m.slots.push(slot));
             count(N::Refused + refused_kind(&view));
-            return Err(Got::Refused(view));
+            return Err(Got::Refused(view.into_view()));
         }
     };
     if null {
@@ -2089,10 +2092,12 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         why: crate::nullviews::last(),
     };
     let is_texture = super::host::is_texture_view(&view);
+    let is_buffer = super::host::is_buffer_view(&view);
     Ok(Arc::new(Kept {
         staged,
-        view,
+        view: view.into_view(),
         is_texture,
+        is_buffer,
         key,
         range,
         stamp,

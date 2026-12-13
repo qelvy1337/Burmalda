@@ -206,6 +206,25 @@ impl Drop for Front {
 
 impl Front {
     #[inline]
+    fn is_seen(&self, addr: usize) -> bool {
+        if self.seen_table.is_empty() {
+            return false;
+        }
+        let mask = self.seen_table.len() - 1;
+        let mut idx = ((addr >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15)) & mask;
+        loop {
+            let cur = self.seen_table[idx];
+            if cur == addr {
+                return true;
+            }
+            if cur == 0 {
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
     fn mark_seen(&mut self, addr: usize) -> bool {
         if self.seen_table.is_empty() {
             self.seen_table.resize(64, 0);
@@ -260,6 +279,28 @@ impl Front {
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
         self.last_ref = addr;
+    }
+
+    /// Pins the title texture backing an `RtvRecord` word slice while it is still
+    /// alive in `TEXTURES`, keeping a dying (`refs == 0`) resource from being resurrected.
+    #[inline]
+    fn retain_rtv_record(&mut self, words: &[u64]) {
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        let Some(ptr) = crate::descriptor::rtv_record_resource(words) else {
+            return;
+        };
+        let addr = ptr as usize;
+        if addr == self.last_ref || self.is_seen(addr) {
+            self.last_ref = addr;
+            return;
+        }
+        if crate::resource::pin_texture_raw(addr) {
+            let _ = self.mark_seen(addr);
+            self.refs.push(addr);
+            self.last_ref = addr;
+        }
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -1549,16 +1590,21 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
     let mut records = [0u64; RECORD * 9];
     let mut present = 0u64;
+    let f = front(this);
     for i in 0..count {
         // SAFETY: the title passes `count` handles, or the first of a range
         // of views 128 bytes apart.
         let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
         present |= u64::from(handle != 0) << i;
-        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
+        let rec = record(handle);
+        f.retain_rtv_record(&rec);
+        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&rec);
     }
-    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
+    let depth_rec = record(depth);
+    f.retain_rtv_record(&depth_rec);
+    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&depth_rec);
     let records = &records[..(count + 1) * RECORD];
-    front(this).put_with(
+    f.put_with(
         TARGETS,
         &[count as u64, present, u64::from(depth != 0)],
         &[bytes_of(records.as_ptr(), records.len())],
@@ -1570,7 +1616,9 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
     }
     let count = if rects.is_null() { 0 } else { count };
     let view = record(handle);
-    front(this).put_with(
+    let f = front(this);
+    f.retain_rtv_record(&view);
+    f.put_with(
         CLEAR_RTV,
         &[u64::from(count)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(color, 1), bytes_of(rects, count as usize)],
@@ -1590,7 +1638,9 @@ extern "system" fn clear_dsv(
     }
     let count = if rects.is_null() { 0 } else { count };
     let view = record(handle);
-    front(this).put_with(
+    let f = front(this);
+    f.retain_rtv_record(&view);
+    f.put_with(
         CLEAR_DSV,
         &[u64::from(count), u64::from(flags) | u64::from(stencil) << 32, Word::word(depth)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],

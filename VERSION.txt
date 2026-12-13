@@ -1,6 +1,6 @@
-﻿Version: burmalda-m27-rebrand
+﻿Version: burmalda-m29b-native-passthrough-fixes
 Type: source
-Parent: m26-pgo
-Date: 2026-12-12
+Parent: burmalda-m27-rebrand (via m29a)
+Date: 2026-12-13
 Status: TESTED_OK
-Note: Autonomous Burmalda rebrand (burmalda.exe, BURMALDA_BUILD_ID, 0% shader cache rebuild, PGO Pass-2 reuse)
+Note: True 1:1 native passthrough (Mode 7), universal monitor auto-res, 12GB VRAM/residency, UAF #4946, Streamline zombie-FG, OwnedFast/stale_read, F10 input-focus, VIrage VICTORY_LOAD_DLLS host hook (0% shader cache)

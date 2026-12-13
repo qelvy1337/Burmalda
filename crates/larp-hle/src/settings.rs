@@ -34,7 +34,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Tar
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
-    input_with_keys,
+    input_with_keys, is_open,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -113,6 +113,8 @@ struct State {
     file: file::File,
     opts: Vec<Opt>,
     menu: menu::Menu,
+    /// Auto-detected monitor output resolution when `LARP_RESOLUTION` is unset (`None` if disabled or in tests).
+    auto_resolution: Option<(u32, u32)>,
     /// The title's settings manager as the hooks found it, and whether its
     /// update is hooked (changes at once).
     manager: Option<&'static SettingsManager>,
@@ -179,12 +181,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
-        Target::Upscaler | Target::FrameGenerator => match text.trim() {
-            "0" if s.target == Target::Upscaler => Some(0.0),
+        Target::Upscaler | Target::FrameGenerator => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "passthrough" | "native" | "taau" | "console" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" if s.target == Target::Upscaler => Some(3.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+            _ => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
@@ -208,8 +210,22 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // One of the title's sizes, by its text (`2560x1440`) or friendly alias (`1080p`, `1440p`, `4k`).
+        Target::OutputSize { .. } => {
+            let trimmed = text.trim();
+            if matches!(trimmed.to_ascii_lowercase().as_str(), "title" | "saved" | "auto" | "default") {
+                return None;
+            }
+            let canonical = match trimmed.to_ascii_lowercase().as_str() {
+                "4k" | "2160p" => "3840x2160",
+                "1440p" | "2k" => "2560x1440",
+                "1080p" => "1920x1080",
+                "936p" => "1664x936",
+                "720p" => "1280x720",
+                _ => trimmed,
+            };
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(canonical)).map(|c| c.value)
+        }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -257,9 +273,24 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
-        Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+        Target::Upscaler => {
+            let taau_env = std::env::var("LARP_UPSCALER").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "taau" | "console")
+            });
+            let mapped = match value.map(|v| v as u32) {
+                Some(0) => {
+                    if taau_env || !larp_gpu::dlss::passthrough_ready() {
+                        Some(larp_gpu::dlss::OWN)
+                    } else {
+                        Some(larp_gpu::dlss::PASSTHROUGH)
+                    }
+                }
+                other => other,
+            };
+            larp_gpu::dlss::ask_upscaler(mapped);
+        }
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
+        Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -433,10 +464,21 @@ pub fn load(path: PathBuf) {
             format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
+    let opt_out_title_res = std::env::var("LARP_RESOLUTION")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "title" | "saved"));
+    let has_env_res = opts
+        .iter()
+        .any(|o| matches!(o.def.target, Target::OutputSize { .. }) && o.env.is_some());
+    let auto_resolution = if !has_env_res && !opt_out_title_res {
+        Some(detect_monitor_output_resolution())
+    } else {
+        None
+    };
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, auto_resolution) {
+            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some((aw, ah))) => format!("{aw}x{ah} from primary monitor"),
+            (None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -445,19 +487,104 @@ pub fn load(path: PathBuf) {
         file,
         opts,
         menu: menu::Menu::default(),
+        auto_resolution,
         manager: None,
         live: false,
         applied: false,
     });
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+/// Queries the physical pixel dimensions of the primary monitor (`EnumDisplaySettingsExW`
+/// is immune to Windows DPI scaling; falls back to `MONITORINFO.rcMonitor`).
+fn primary_monitor_physical_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsExW, GetMonitorInfoW,
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint,
+    };
+    // SAFETY: Win32 GDI read-only queries with zero-initialized, size-tagged structs.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if monitor.is_null() {
+            return None;
+        }
+        let mut mi: MONITORINFOEXW = std::mem::zeroed();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(monitor, (&raw mut mi).cast()) == 0 {
+            return None;
+        }
+        let mut dm: DEVMODEW = std::mem::zeroed();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsExW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &raw mut dm, 0) != 0
+            && dm.dmPelsWidth > 0
+            && dm.dmPelsHeight > 0
+        {
+            return Some((dm.dmPelsWidth, dm.dmPelsHeight));
+        }
+        let rc = mi.monitorInfo.rcMonitor;
+        let w = u32::try_from(rc.right - rc.left).ok().filter(|&v| v > 0)?;
+        let h = u32::try_from(rc.bottom - rc.top).ok().filter(|&v| v > 0)?;
+        Some((w, h))
+    }
+}
+
+/// Maps physical monitor size `(pw, ph)` to a safe title output size:
+/// - Series S is capped at `1920x1080` (`listed_within`).
+/// - Series X with `LARP_ULTRAWIDE=1` preserves `(pw & !7, ph & !7)` within 4K pixel budget.
+/// - Series X otherwise picks the largest listed `16:9` size inside `(pw.min(3840), ph.min(2160))`.
+fn map_monitor_to_output(pw: u32, ph: u32, series_s: bool, ultrawide: bool) -> (u32, u32) {
+    if pw < 1280 || ph < 720 || pw < ph {
+        return (1920, 1080);
+    }
+    if series_s {
+        return listed_within(pw.min(1920), ph.min(1080));
+    }
+    if ultrawide {
+        let cw = pw.min(3840);
+        let ch = ph.min(2160);
+        let w = (cw & !7).max(1280);
+        let h = (ch & !7).max(720);
+        if u64::from(w) * u64::from(h) <= 3840 * 2160 {
+            return (w, h);
+        }
+        return listed_within(cw, ch);
+    }
+    let (lw, lh) = listed_within(pw.min(3840), ph.min(2160));
+    if pw >= 1920 && ph >= 1080 && (lw, lh) == (1280, 720) {
+        (1920, 1080)
+    } else {
+        (lw, lh)
+    }
+}
+
+fn detect_monitor_output_resolution() -> (u32, u32) {
+    let series_s = larp_gpu::console::current() == larp_gpu::console::Console::SeriesS;
+    let ultrawide = std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1");
+    let Some((pw, ph)) = primary_monitor_physical_size() else {
+        tracing::info!("resolution: monitor query unavailable; defaulting to 1920x1080");
+        return (1920, 1080);
+    };
+    let mapped = map_monitor_to_output(pw, ph, series_s, ultrawide);
+    tracing::info!(
+        monitor_w = pw,
+        monitor_h = ph,
+        output_w = mapped.0,
+        output_h = mapped.1,
+        series_s,
+        ultrawide,
+        "resolution: auto-detected primary monitor output size"
+    );
+    mapped
+}
+
+/// The output size this run asks for (the environment's or auto-detected
+/// primary monitor size); `None` if explicitly kept at the title's saved
+/// setting (`LARP_RESOLUTION=title`). Known from [`load`] on.
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    o.env.as_ref().map(|(_, v)| size_of(*v)).or(s.auto_resolution)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
@@ -745,6 +872,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let auto_res = s.auto_resolution;
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
@@ -752,7 +880,12 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        let auto_v = if matches!(o.def.target, Target::OutputSize { .. }) && o.env.is_none() {
+            auto_res.map(|(w, h)| size(w, h))
+        } else {
+            None
+        };
+        match o.written().or(auto_v) {
             None => {
                 if first
                     || o.title.is_none()
@@ -1187,6 +1320,7 @@ mod tests {
             file: file::File::parse(contents),
             opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
             menu: menu::Menu::default(),
+            auto_resolution: None,
             manager: None,
             live: false,
             applied: false,
@@ -1216,5 +1350,23 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn monitor_auto_detection_maps_1080p_1440p_4k_ultrawide_and_series_s() {
+        // Series X standard 16:9 & 16:10 panels
+        assert_eq!(map_monitor_to_output(1920, 1080, false, false), (1920, 1080));
+        assert_eq!(map_monitor_to_output(2560, 1440, false, false), (2560, 1440));
+        assert_eq!(map_monitor_to_output(2560, 1600, false, false), (2560, 1440));
+        assert_eq!(map_monitor_to_output(3840, 2160, false, false), (3840, 2160));
+        assert_eq!(map_monitor_to_output(3440, 1440, false, false), (2560, 1440));
+        // Ultrawide active keeps native 21:9
+        assert_eq!(map_monitor_to_output(3440, 1440, false, true), (3440, 1440));
+        // Series S strictly capped at 1080p
+        assert_eq!(map_monitor_to_output(2560, 1440, true, false), (1920, 1080));
+        assert_eq!(map_monitor_to_output(3840, 2160, true, false), (1920, 1080));
+        assert_eq!(map_monitor_to_output(1920, 1080, true, false), (1920, 1080));
+        // Tiny/portrait fallback stays safe
+        assert_eq!(map_monitor_to_output(1080, 1920, false, false), (1920, 1080));
     }
 }

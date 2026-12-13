@@ -106,6 +106,7 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+static CLIP_DIRTY: AtomicBool = AtomicBool::new(false);
 static RIGHT_STICK_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
 /// True when `look_pull` ran with camera look disabled on the `LookInputBlock`
@@ -221,7 +222,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    // Check if the title's own `look_pull` disabled camera look on this block:
+    // Check if GTA VI's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
     // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
@@ -409,6 +410,13 @@ pub fn captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+/// Marks the cursor clip region as needing re-application after menu close or frame reset.
+pub(crate) fn mark_clip_dirty() {
+    CLIP_DIRTY.store(true, Ordering::Release);
+    RAW_DELTA.clear();
+    STICK_DELTA.clear();
+}
+
 /// Captures the mouse (`on`) for the look in `hwnd`, or lets it go: held in
 /// the client area while captured. Called every poll; the counts gathered
 /// while not captured are dropped.
@@ -426,6 +434,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
         }
         return;
     }
+    let _dirty = CLIP_DIRTY.swap(false, Ordering::AcqRel);
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a window of this process; plain queries and a clip.
     unsafe {
