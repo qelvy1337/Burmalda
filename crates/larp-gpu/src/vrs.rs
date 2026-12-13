@@ -783,21 +783,50 @@ fn build_downsample_barriers(
     };
     let mut before = Vec::with_capacity(2);
     let mut after = Vec::with_capacity(2);
+    // Downsample always records onto a direct list; any COMPUTE_QUEUE_* layout
+    // (24..=29) has implicitly decayed to COMMON across queue boundaries.
+    let src_layout = if (24..=29).contains(&src_layout) {
+        crate::barriers::LAYOUT_COMMON
+    } else {
+        src_layout
+    };
     // Layouts a direct list may read as `SHADER_RESOURCE` without a change
     // (COMMON, GENERIC_READ, SHADER_RESOURCE, DIRECT_QUEUE_COMMON /
     // GENERIC_READ / SHADER_RESOURCE).
     let src_already_srv = matches!(src_layout, 0 | 1 | 6 | 18 | 19 | 21);
     if !src_already_srv {
-        let is_undef = src_layout == crate::barriers::LAYOUT_UNDEFINED;
-        let (orig_sync, orig_access) = if is_undef {
-            (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS)
-        } else if src_layout == D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32 {
-            (
+        let (orig_sync, orig_access) = match src_layout {
+            crate::barriers::LAYOUT_UNDEFINED => {
+                (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS)
+            }
+            2 => (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET),
+            3 | 20 => (
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            ),
+            4 => (
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+            ),
+            5 => (
+                D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+            ),
+            7 | 22 => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+            8 | 23 => (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST),
+            9 => (
+                D3D12_BARRIER_SYNC_RESOLVE,
+                D3D12_BARRIER_ACCESS_RESOLVE_SOURCE,
+            ),
+            10 => (
+                D3D12_BARRIER_SYNC_RESOLVE,
+                D3D12_BARRIER_ACCESS_RESOLVE_DEST,
+            ),
+            11 => (
                 D3D12_BARRIER_SYNC_PIXEL_SHADING,
                 D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
-            )
-        } else {
-            (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON)
+            ),
+            _ => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
         };
         before.push(D3D12_TEXTURE_BARRIER {
             SyncBefore: orig_sync,
@@ -1616,5 +1645,25 @@ mod tests {
         assert_eq!(before2.len(), 1);
         assert_eq!(after2.len(), 1);
         assert_eq!(before2[0].SyncBefore, D3D12_BARRIER_SYNC_PIXEL_SHADING);
+
+        // COMPUTE_QUEUE_UNORDERED_ACCESS (26) decays to COMMON on a direct list -> 1 barrier only.
+        let (before_cmp, after_cmp) = build_downsample_barriers(
+            src_ptr,
+            D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32,
+            dst_ptr,
+        );
+        assert_eq!(before_cmp.len(), 1);
+        assert_eq!(after_cmp.len(), 1);
+
+        // UNORDERED_ACCESS (3) pairs with ACCESS_UNORDERED_ACCESS, never ACCESS_COMMON.
+        let (before_uav, after_uav) = build_downsample_barriers(
+            src_ptr,
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
+            dst_ptr,
+        );
+        assert_eq!(before_uav.len(), 2);
+        assert_eq!(after_uav.len(), 2);
+        assert_eq!(before_uav[0].AccessBefore, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+        assert_eq!(after_uav[0].AccessAfter, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
     }
 }

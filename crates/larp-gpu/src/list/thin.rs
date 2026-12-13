@@ -548,8 +548,13 @@ static READY: Mutex<ReadyState> = Mutex::new(ReadyState {
 static WORK: Condvar = Condvar::new();
 
 
-/// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Lists of ours no recording uses (split into direct [0] and compute [1]
+/// so a `HostList` never crosses command-list types across resets).
+static BACKS: Mutex<[Vec<usize>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+fn back_bucket(kind: u32) -> usize {
+    usize::from(kind == 2 && crate::queues::async_compute())
+}
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -751,9 +756,11 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             const BACKS_MOST: usize = 256;
+            let bucket = back_bucket(self.kind);
             let keep = {
                 let mut backs = held(&BACKS);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
+                let pool = &mut backs[bucket];
+                (pool.len() < BACKS_MOST).then(|| pool.push(inner.back)).is_some()
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
@@ -769,8 +776,9 @@ impl Drop for Recording {
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
-        // SAFETY: a list of ours nobody uses.
+    let bucket = back_bucket(kind);
+    if let Some(back) = held(&BACKS)[bucket].pop() {
+        // SAFETY: a list of ours nobody uses, matching `bucket`.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
