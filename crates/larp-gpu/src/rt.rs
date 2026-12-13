@@ -2991,9 +2991,25 @@ fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -
     flags & ALLOW_COMPACTION != 0 || (updating && prev_compactable)
 }
 
+/// Whether this build should emit a D3D12 compacted-size post-build query (`vodka#154`).
+/// In-place updates strip `ALLOW_COMPACTION` and omit post-build queries, while non-compactable
+/// builds never request one.
+#[inline]
+fn needs_postbuild_slot(updating: bool, flags: u32) -> bool {
+    !updating && (flags & ALLOW_COMPACTION != 0)
+}
+
+#[inline]
+fn postbuild_refusal_counter(updating: bool, job_flags: u32) -> usize {
+    if updating || (job_flags & ALLOW_COMPACTION == 0) { C_POST_UNFLAGGED } else { C_POST_NO_BUFFER }
+}
+
 #[cfg(test)]
 mod compaction_tests {
-    use super::{ALLOW_COMPACTION, compactable_after_build};
+    use super::{
+        ALLOW_COMPACTION, C_POST_NO_BUFFER, C_POST_UNFLAGGED, compactable_after_build, needs_postbuild_slot,
+        postbuild_refusal_counter,
+    };
 
     #[test]
     fn in_place_update_preserves_prior_compactability() {
@@ -3006,6 +3022,19 @@ mod compaction_tests {
         assert!(!compactable_after_build(0, true, false));
         // A fresh full build without the flag is not compactable, whatever stood there before.
         assert!(!compactable_after_build(0, false, true));
+    }
+
+    #[test]
+    fn postbuild_slot_gating_skips_non_compactable_and_in_place_updates() {
+        assert!(needs_postbuild_slot(false, ALLOW_COMPACTION));
+        assert!(!needs_postbuild_slot(false, 0));
+        assert!(!needs_postbuild_slot(true, ALLOW_COMPACTION));
+        assert!(!needs_postbuild_slot(true, 0));
+
+        assert_eq!(postbuild_refusal_counter(false, ALLOW_COMPACTION), C_POST_NO_BUFFER);
+        assert_eq!(postbuild_refusal_counter(false, 0), C_POST_UNFLAGGED);
+        assert_eq!(postbuild_refusal_counter(true, ALLOW_COMPACTION), C_POST_UNFLAGGED);
+        assert_eq!(postbuild_refusal_counter(true, 0), C_POST_UNFLAGGED);
     }
 }
 
@@ -3734,11 +3763,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 range
             };
-            // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
-                slots += 1;
-                (p.clone(), slots - 1)
-            });
+            // Its compacted size's qword: omitted on non-compactable builds and in-place
+            // updates (where `ALLOW_COMPACTION` was stripped above per NVIDIA Xid 109 guard;
+            // `Structure::compactable` itself is preserved below via `compactable_after_build`,
+            // matching `vodka#154`).
+            let slot = post
+                .as_ref()
+                .filter(|_| compactable && needs_postbuild_slot(updating, flags))
+                .map(|p| {
+                    slots += 1;
+                    (p.clone(), slots - 1)
+                });
             let at = slot.as_ref().map(|s| s.1);
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
@@ -3862,13 +3897,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    // Skip post-build barriers/retention if every candidate turned out to be an in-place update.
+    let active_post = post.as_ref().filter(|_| slots > 0);
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
     let mut before = Vec::new();
     if !passes {
         before.push(uav_barrier());
     }
-    if let Some(p) = &post {
+    if let Some(p) = active_post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     if !before.is_empty() {
@@ -3887,7 +3924,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
+        let post_gpu = active_post.map_or(0, |p| p.resource.GetGPUVirtualAddress());
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
@@ -3912,7 +3949,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         let mut after = vec![uav_barrier()];
-        if let Some(p) = &post {
+        if let Some(p) = active_post {
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
         l4.ResourceBarrier(&after);
@@ -3920,7 +3957,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    give_sizes(l, active_post, &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -4094,15 +4131,16 @@ fn give_sizes(
         l.keep(&post.resource);
     }
     let mut copied = false;
-    for (_, k, slot) in descs {
+    for (desc, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
             continue;
         }
         let (Some(post), Some(slot)) = (post, slot) else {
-            // Built without ALLOW_COMPACTION, or the call's post-build buffer could not be
-            // made.
-            let why = if job.flags & ALLOW_COMPACTION == 0 { C_POST_UNFLAGGED } else { C_POST_NO_BUFFER };
+            // Built without ALLOW_COMPACTION (or as an in-place update), or the call's
+            // post-build buffer could not be made.
+            let updating = desc.SourceAccelerationStructureData != 0;
+            let why = postbuild_refusal_counter(updating, job.flags);
             C[why].fetch_add(job.posts.len() as u64, Ordering::Relaxed);
             continue;
         };

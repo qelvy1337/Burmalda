@@ -125,8 +125,34 @@ pub(crate) fn release_waited() -> [u64; 5] {
 static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
-/// How often the memory of a value wait a queue stands at is read.
+/// Lock-free mirror of `*STANDS_AT_VALUE.0` so [`watch_values`] can bail out of
+/// spinning without contending on mutex cache lines.
+static STANDS_AT_VALUE_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Incremented each time `STANDS_AT_VALUE` transitions `false -> true` so each
+/// wait episode gets at most one adaptive spin even across fast cycles.
+static STANDS_EPISODE: AtomicU64 = AtomicU64::new(0);
+
+/// Adaptive spin window before sleeping in [`watch_values`].
+const VALUE_SPIN: std::time::Duration = std::time::Duration::from_micros(200);
+
+/// Minimum interval between [`any_value_met`] probes during the adaptive spin.
+const VALUE_SPIN_CHECK: std::time::Duration = std::time::Duration::from_micros(25);
+
+/// How often the memory of a value wait a queue stands at is polled after spinning.
 const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+
+/// Checks without blocking whether any waiting queue currently stands at a
+/// satisfied `Held::Value`.
+fn any_value_met() -> bool {
+    WAITING.try_lock().is_ok_and(|waiting| {
+        waiting.iter().any(|&q| {
+            // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+            let held = unsafe { &(*(q as *const Queue)).held };
+            held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
+        })
+    })
+}
 
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
@@ -145,24 +171,66 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// 60).
 fn watch_values() {
     crate::host::frame_role(crate::host::FrameRole::Waiter);
+    let mut spun = false;
+    let mut last_episode = 0u64;
     loop {
-        {
+        let episode = {
             let mut stands = lock(&STANDS_AT_VALUE.0);
-            while !*stands {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
+            if !*stands {
+                spun = false;
+                while !*stands {
+                    let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                    stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
+                }
             }
+            STANDS_EPISODE.load(Ordering::Acquire)
+        };
+        if episode != last_episode {
+            spun = false;
+            last_episode = episode;
         }
-        std::thread::sleep(VALUE_WATCH);
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
-            waiting.iter().any(|&q| {
-                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
-            })
-        });
+        let mut met = if !spun {
+            spun = true;
+            let mut found = any_value_met();
+            if !found {
+                let now = std::time::Instant::now();
+                let spin_until = now + VALUE_SPIN;
+                let mut next_check = now + VALUE_SPIN_CHECK;
+                while std::time::Instant::now() < spin_until {
+                    for _ in 0..32 {
+                        std::hint::spin_loop();
+                    }
+                    let t = std::time::Instant::now();
+                    if t >= next_check {
+                        next_check = t + VALUE_SPIN_CHECK;
+                        if !STANDS_AT_VALUE_FLAG.load(Ordering::Acquire) {
+                            spun = false;
+                            break;
+                        }
+                        found = any_value_met();
+                        if found {
+                            break;
+                        }
+                    }
+                }
+                if !found && spun && STANDS_AT_VALUE_FLAG.load(Ordering::Acquire) {
+                    found = any_value_met();
+                }
+            }
+            found
+        } else {
+            false
+        };
+        if !met {
+            if !STANDS_AT_VALUE_FLAG.load(Ordering::Acquire) {
+                spun = false;
+                continue;
+            }
+            std::thread::sleep(VALUE_WATCH);
+            met = any_value_met();
+        }
         if met {
+            spun = false;
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
             if seen <= 4 || seen.is_power_of_two() {
@@ -184,6 +252,10 @@ fn stands_at_value(stands: bool) {
         return;
     }
     *now = stands;
+    STANDS_AT_VALUE_FLAG.store(stands, Ordering::Release);
+    if stands {
+        STANDS_EPISODE.fetch_add(1, Ordering::Release);
+    }
     drop(now);
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
@@ -403,6 +475,87 @@ fn release_held_flagged(all: bool, by: Releaser) {
     }
 }
 
+fn parse_coalesce_sends(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn coalesce_sends() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let enabled = parse_coalesce_sends(std::env::var("LARP_COALESCE_SENDS").ok().as_deref());
+        tracing::info!(enabled, "LARP_COALESCE_SENDS: coalesce consecutive Held::Run entries across met waits");
+        enabled
+    });
+    *ON
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldKind {
+    Wait,
+    Value { met: bool },
+    Run,
+    Signal,
+}
+
+fn classify_held(item: &Held) -> HeldKind {
+    match item {
+        Held::Wait(..) => HeldKind::Wait,
+        Held::Value(wait) => HeldKind::Value { met: wait.met() },
+        Held::Run(..) => HeldKind::Run,
+        Held::Signal(..) => HeldKind::Signal,
+    }
+}
+
+/// Coalesces consecutive [`Held::Run`] entries from the front of `held` when
+/// separated only by already-met [`Held::Value`] waits (`w.met() == true`).
+/// Stops immediately on any [`Held::Signal`], [`Held::Wait`], or unmet
+/// [`Held::Value`] (`!w.met()`). Returns how many parts separated by met waits
+/// were merged together (`C::PartsTogether`).
+fn coalesce_following_runs<T, L>(
+    held: &mut VecDeque<T>,
+    classify: impl Fn(&T) -> HeldKind,
+    mut take_run: impl FnMut(T) -> (Vec<L>, Vec<usize>, [u64; 2]),
+    lists: &mut Vec<L>,
+    order: &mut Vec<usize>,
+    after: &mut [u64; 2],
+) -> u64 {
+    let mut parts_together = 0u64;
+    loop {
+        let mut waits = 0usize;
+        let mut can_coalesce = false;
+        for item in held.iter() {
+            match classify(item) {
+                HeldKind::Value { met: true } => waits += 1,
+                HeldKind::Run => {
+                    can_coalesce = true;
+                    break;
+                }
+                HeldKind::Value { met: false } | HeldKind::Wait | HeldKind::Signal => break,
+            }
+        }
+        if !can_coalesce {
+            break;
+        }
+        for _ in 0..waits {
+            let _ = held.pop_front();
+        }
+        if let Some(next_item) = held.pop_front() {
+            let (next_lists, next_order, next_after) = take_run(next_item);
+            let base = lists.len();
+            lists.extend(next_lists);
+            order.extend(next_order.into_iter().map(|i| base + i));
+            for (b, a) in after.iter_mut().zip(next_after) {
+                *b = (*b).max(a);
+            }
+            if waits > 0 {
+                parts_together += 1;
+            }
+        }
+    }
+    parts_together
+}
+
 /// One pass over the waiting queues, [`RELEASING`] held by the caller.
 fn drain_held(all: bool, queues: &mut Vec<usize>) {
     // Whether a queue is left standing at a memory value: the last pass
@@ -461,7 +614,22 @@ fn drain_held(all: bool, queues: &mut Vec<usize>) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
+                        let parts_together = if coalesce_sends() {
+                            coalesce_following_runs(
+                                &mut held,
+                                classify_held,
+                                |item| match item {
+                                    Held::Run(l, o, a) => (l, o, a),
+                                    _ => unreachable!("coalesce_following_runs only pops Held::Run after waits"),
+                                },
+                                &mut lists,
+                                &mut order,
+                                &mut after,
+                            )
+                        } else {
+                            0
+                        };
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -473,20 +641,12 @@ fn drain_held(all: bool, queues: &mut Vec<usize>) {
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
                         #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held.iter().take(waits).all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
+                        if parts_together > 0 {
+                            crate::copystat::add(crate::copystat::C::PartsTogether, parts_together);
                         }
+                        #[cfg(not(feature = "diagnostics"))]
+                        let _ = parts_together;
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
@@ -1217,3 +1377,159 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::{HeldKind, coalesce_following_runs, parse_coalesce_sends};
+
+    enum TestHeld {
+        Wait,
+        Value(bool),
+        Run(Vec<&'static str>, Vec<usize>, [u64; 2]),
+        Signal(u64),
+    }
+
+    fn classify_test(item: &TestHeld) -> HeldKind {
+        match item {
+            TestHeld::Wait => HeldKind::Wait,
+            TestHeld::Value(met) => HeldKind::Value { met: *met },
+            TestHeld::Run(..) => HeldKind::Run,
+            TestHeld::Signal(_) => HeldKind::Signal,
+        }
+    }
+
+    fn take_test_run(item: TestHeld) -> (Vec<&'static str>, Vec<usize>, [u64; 2]) {
+        match item {
+            TestHeld::Run(l, o, a) => (l, o, a),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn coalesce_merges_runs_across_met_value_waits() {
+        let mut queue = VecDeque::from([
+            TestHeld::Value(true),
+            TestHeld::Run(vec!["b0", "b1"], vec![1, 0], [5, 2]),
+            TestHeld::Value(true),
+            TestHeld::Value(true),
+            TestHeld::Run(vec!["c0"], vec![0], [3, 9]),
+            TestHeld::Signal(42),
+            TestHeld::Run(vec!["d0"], vec![0], [10, 10]),
+        ]);
+        let mut lists = vec!["a0"];
+        let mut order = vec![0];
+        let mut after = [1, 4];
+
+        let merged = coalesce_following_runs(
+            &mut queue,
+            classify_test,
+            take_test_run,
+            &mut lists,
+            &mut order,
+            &mut after,
+        );
+
+        assert_eq!(merged, 2);
+        assert_eq!(lists, vec!["a0", "b0", "b1", "c0"]);
+        assert_eq!(order, vec![0, 2, 1, 3]);
+        assert_eq!(after, [5, 9]);
+        assert_eq!(queue.len(), 2);
+        assert!(matches!(queue.front(), Some(TestHeld::Signal(42))));
+    }
+
+    #[test]
+    fn coalesce_stops_at_signal_even_after_met_value() {
+        let mut queue = VecDeque::from([
+            TestHeld::Value(true),
+            TestHeld::Signal(7),
+            TestHeld::Run(vec!["b0"], vec![0], [9, 9]),
+        ]);
+        let mut lists = vec!["a0"];
+        let mut order = vec![0];
+        let mut after = [1, 2];
+
+        let merged = coalesce_following_runs(
+            &mut queue,
+            classify_test,
+            take_test_run,
+            &mut lists,
+            &mut order,
+            &mut after,
+        );
+
+        assert_eq!(merged, 0);
+        assert_eq!(lists, vec!["a0"]);
+        assert_eq!(order, vec![0]);
+        assert_eq!(after, [1, 2]);
+        assert_eq!(queue.len(), 3);
+        assert!(matches!(queue.front(), Some(TestHeld::Value(true))));
+    }
+
+    #[test]
+    fn coalesce_stops_at_unmet_value_wait() {
+        let mut queue = VecDeque::from([
+            TestHeld::Value(true),
+            TestHeld::Value(false),
+            TestHeld::Run(vec!["b0"], vec![0], [8, 8]),
+        ]);
+        let mut lists = vec!["a0"];
+        let mut order = vec![0];
+        let mut after = [2, 3];
+
+        let merged = coalesce_following_runs(
+            &mut queue,
+            classify_test,
+            take_test_run,
+            &mut lists,
+            &mut order,
+            &mut after,
+        );
+
+        assert_eq!(merged, 0);
+        assert_eq!(lists, vec!["a0"]);
+        assert_eq!(order, vec![0]);
+        assert_eq!(after, [2, 3]);
+        assert_eq!(queue.len(), 3);
+        assert!(matches!(queue.front(), Some(TestHeld::Value(true))));
+    }
+
+    #[test]
+    fn coalesce_stops_at_fence_wait() {
+        let mut queue = VecDeque::from([
+            TestHeld::Wait,
+            TestHeld::Run(vec!["b0"], vec![0], [4, 4]),
+        ]);
+        let mut lists = vec!["a0"];
+        let mut order = vec![0];
+        let mut after = [1, 1];
+
+        let merged = coalesce_following_runs(
+            &mut queue,
+            classify_test,
+            take_test_run,
+            &mut lists,
+            &mut order,
+            &mut after,
+        );
+
+        assert_eq!(merged, 0);
+        assert_eq!(lists, vec!["a0"]);
+        assert_eq!(queue.len(), 2);
+        assert!(matches!(queue.front(), Some(TestHeld::Wait)));
+    }
+
+    #[test]
+    fn parse_coalesce_sends_supports_bidirectional_ab_flags() {
+        assert!(parse_coalesce_sends(None));
+        assert!(parse_coalesce_sends(Some("")));
+        assert!(parse_coalesce_sends(Some("1")));
+        assert!(parse_coalesce_sends(Some("on")));
+        assert!(parse_coalesce_sends(Some("true")));
+        assert!(parse_coalesce_sends(Some("yes")));
+        for off in ["0", " 0 ", "off", " OFF ", "false", "no"] {
+            assert!(!parse_coalesce_sends(Some(off)), "expected off for {off:?}");
+        }
+    }
+}

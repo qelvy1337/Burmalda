@@ -2331,22 +2331,33 @@ impl Shadow {
         self.owned && self.uploaded.is_none() && !self.fed
     }
 
+    /// Mapped write-combined VRAM pointer for direct ReBAR feeds (`fed_copy`
+    /// or `uploaded_copy`), or `None` when backed by unmapped `DEFAULT` memory.
+    pub(crate) fn direct_data(&self) -> Option<*mut u8> {
+        (!self.data.is_null() && (self.fed || self.uploaded.is_some())).then_some(self.data)
+    }
+
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
-    /// card's memory of the heap's title buffer's size on 64 KiB, made
-    /// zeroed, that no CPU maps, placed over a host heap of its own
-    /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
-    /// everything that binds, views or keeps a copy works on it unchanged:
-    /// nothing refreshes it, guards it, compares it or copies it back
-    /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
-    /// its bytes go up from title memory through the feed. Not counted with
-    /// the copies of memory the GPU owns.
+    /// card's memory of the heap's title buffer's size on 64 KiB, placed over
+    /// a host heap of its own ([`Shadow::on_element`] places more in it). Uses
+    /// CPU-mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR direct) when supported and
+    /// `LARP_DIRECT_HEAP` / `LARP_REBAR_DIRECT` is enabled, otherwise falls back
+    /// to `DEFAULT`.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let host = host()?;
+        let (buffer, heap, data) = if let Some((buffer, heap, data)) =
+            host.uav_buffer_in_heap_mapped(crate::hostmem::Pool::FedHeap, size)
+        {
+            (buffer, heap, data)
+        } else {
+            let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+            (buffer, heap, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
@@ -2462,11 +2473,21 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let (buffer, data) = if crate::host::rebar_direct()
+            && let Some((buffer, data)) = host.card_mapped_scratch_buffer(crate::hostmem::Pool::Copies, size, true)
+        {
+            // Tail zeroing (for `size > len`) is deferred to the submit/flush
+            // thread via `DirectOwnedSend::zero_tail` to keep title threads
+            // free of write-combined memory writes.
+            (buffer, data)
+        } else {
+            (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
@@ -4223,16 +4244,58 @@ impl OwnedSend {
     }
 }
 
+/// Buffered ReBAR direct upload for a `GPU_UPLOAD`-backed `bufobj` copy.
+/// Staged in cached system RAM on title threads and streamed via `write_wc` +
+/// `_mm_sfence()` only on the submit/flush thread.
+pub(crate) struct DirectOwnedSend {
+    pub(crate) copy: Arc<Shadow>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) zero_tail: bool,
+}
+
+fn dedup_latest<T>(items: Vec<T>, key: impl Fn(&T) -> usize, mut fold: impl FnMut(&mut T, &T)) -> Vec<T> {
+    if items.len() <= 1 {
+        return items;
+    }
+    let mut seen: crate::host::FastMap<usize, usize> = crate::host::FastMap::default();
+    let mut kept = Vec::with_capacity(items.len());
+    for entry in items.into_iter().rev() {
+        let k = key(&entry);
+        if let Some(&idx) = seen.get(&k) {
+            fold(&mut kept[idx], &entry);
+        } else {
+            seen.insert(k, kept.len());
+            kept.push(entry);
+        }
+    }
+    kept.reverse();
+    kept
+}
+
+/// Deduplicates `direct` entries by target `Shadow`, retaining only the latest
+/// write per copy while preserving last-occurrence submission order and
+/// propagating `zero_tail` from any superseded entry.
+pub(crate) fn dedup_direct_sends(direct: Vec<DirectOwnedSend>) -> Vec<DirectOwnedSend> {
+    dedup_latest(direct, |entry| Arc::as_ptr(&entry.copy) as usize, |kept, dropped| {
+        kept.zero_tail |= dropped.zero_tail;
+    })
+}
+
 /// The uploads waiting, and the upload memory they are cut from.
 struct Sends {
     sends: Vec<OwnedSend>,
+    direct: Vec<DirectOwnedSend>,
     staging: crate::staging::Staging,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
+    direct: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+/// Count of initial direct `Upload::First` copies currently staging into [`OWNED_SENDS`].
+static DIRECT_FIRST_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
     let released = match OWNED_SENDS.try_lock() {
@@ -4249,6 +4312,12 @@ static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// Uploads of taken buffers' bytes since the start, by [`Upload`]: count
 /// and bytes each, then those that found no upload buffer.
 pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn first_direct_sends() -> std::sync::MutexGuard<'static, Sends> {
+    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    DIRECT_FIRST_ACTIVE.fetch_add(1, Ordering::AcqRel);
+    sends
+}
 
 /// [`OWNED_SENDS`] taken for a copy's first upload ([`Upload::First`]) by
 /// [`lookup`], with the piece of upload memory cut for it: under the table's
@@ -4298,7 +4367,46 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+fn owned_upload_direct_first(mut sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Shadow>) {
+    if shadow.direct_data().is_none() {
+        DIRECT_FIRST_ACTIVE.fetch_sub(1, Ordering::Release);
+        drop(sends);
+        return;
+    }
+    let len = shadow.len as usize;
+    if let Some(object) = &shadow.uploaded {
+        let mut bytes = vec![0u8; len];
+        if !crate::host::read_title(shadow.start as *const u8, &mut bytes) {
+            bytes.fill(0);
+        }
+        crate::bufobj::sent(object, crate::bufobj::Sent::First, &bytes);
+        sends.direct.push(DirectOwnedSend { copy: shadow.clone(), bytes, zero_tail: true });
+        OWNED_WAITING.store(true, Ordering::Release);
+    }
+    DIRECT_FIRST_ACTIVE.fetch_sub(1, Ordering::Release);
+    drop(sends);
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if shadow.direct_data().is_some()
+        && let Some(object) = &shadow.uploaded
+    {
+        if matches!(why, Upload::First) {
+            let sends = first_direct_sends();
+            owned_upload_direct_first(sends, shadow);
+            return;
+        }
+        let len = shadow.len as usize;
+        let mut bytes = vec![0u8; len];
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::host::read_title(shadow.start as *const u8, &mut bytes) {
+            bytes.fill(0);
+        }
+        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &bytes);
+        sends.direct.push(DirectOwnedSend { copy: shadow.clone(), bytes, zero_tail: false });
+        OWNED_WAITING.store(true, Ordering::Release);
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4404,7 +4512,7 @@ fn owned_upload_held(
 /// Whether uploads of taken buffers or buffer objects wait for a
 /// submission ([`owned_sends`]).
 pub(crate) fn owned_sends_waiting() -> bool {
-    OWNED_WAITING.load(Ordering::Acquire)
+    OWNED_WAITING.load(Ordering::Acquire) || DIRECT_FIRST_ACTIVE.load(Ordering::Acquire) != 0
 }
 
 /// The uploads waiting, in the order they were made, taken by submission
@@ -4412,14 +4520,15 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// retires the upload buffers of their own once they are on the queue. The
 /// arenas they were cut from are used again once that submission has
 /// finished.
-pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
+pub(crate) fn owned_sends(number: u64) -> (Vec<OwnedSend>, Vec<DirectOwnedSend>) {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
+    let direct = std::mem::take(&mut s.direct);
     for send in &sends {
         s.staging.taken(send.arena, number);
     }
-    sends
+    (sends, direct)
 }
 
 fn insert_entry<S>(
@@ -5095,7 +5204,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let direct_first = if first && copy.direct_data().is_some() {
+                Some(first_direct_sends())
+            } else {
+                None
+            };
+            let sends = if first && direct_first.is_none() && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -5127,10 +5241,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             entry.shadow = Some(copy.clone());
             drop(map);
-            match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
-                None => {}
+            if let Some(sends) = direct_first {
+                owned_upload_direct_first(sends, &copy);
+            } else {
+                match sends {
+                    Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
+                    None if first => no_upload(&copy),
+                    None => {}
+                }
             }
             if let Some(old) = old {
                 crate::host::retire(old);
@@ -6193,5 +6311,22 @@ mod carded_tests {
         assert_eq!(Arc::strong_count(slot), 2);
         drop(shared);
         assert_eq!(Arc::strong_count(slot), 1);
+    }
+
+    #[test]
+    fn dedup_direct_sends_retains_latest_entry_per_copy_and_preserves_zero_tail() {
+        let items = vec![
+            (1usize, b"a0", true),
+            (2usize, b"b0", false),
+            (1usize, b"a1", false),
+            (3usize, b"c0", true),
+            (2usize, b"b1", false),
+        ];
+        let deduped = super::dedup_latest(
+            items,
+            |&(id, _, _)| id,
+            |kept, dropped| kept.2 |= dropped.2,
+        );
+        assert_eq!(deduped, vec![(1usize, b"a1", true), (3usize, b"c0", true), (2usize, b"b1", false)]);
     }
 }

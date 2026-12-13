@@ -60,6 +60,9 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// Smaller heaps for `Kind::GpuUpload` so an idle spare costs at most 32 MiB VRAM.
+const GPU_UPLOAD_HEAP: u64 = 32 << 20;
+const GPU_UPLOAD_MOST: u64 = 16 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
@@ -78,28 +81,43 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// CPU-mapped VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`, ReBAR) for buffers rewritten every use.
+    GpuUpload = 4,
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if matches!(self, Kind::Card | Kind::GpuUpload) {
+            crate::hostmem::Place::Card
+        } else {
+            crate::hostmem::Place::Pc
+        }
     }
+}
+
+fn heap_size(kind: Kind) -> u64 {
+    if kind == Kind::GpuUpload { GPU_UPLOAD_HEAP } else { HEAP }
+}
+
+fn most_size(kind: Kind) -> u64 {
+    if kind == Kind::GpuUpload { GPU_UPLOAD_MOST } else { MOST }
 }
 
 struct Heap {
     heap: ID3D12Heap,
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
-    /// When a DEFAULT heap became completely free, cleared on reuse.
+    /// When a card or GPU-upload heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -115,7 +133,8 @@ struct AlignedPool(Mutex<Pool>);
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for AlignedPool {}
 
-static POOLS: [AlignedPool; 4] = [
+static POOLS: [AlignedPool; 5] = [
+    AlignedPool(Mutex::new(Pool { heaps: Vec::new(), refused: false })),
     AlignedPool(Mutex::new(Pool { heaps: Vec::new(), refused: false })),
     AlignedPool(Mutex::new(Pool { heaps: Vec::new(), refused: false })),
     AlignedPool(Mutex::new(Pool { heaps: Vec::new(), refused: false })),
@@ -173,8 +192,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let heap_bytes = heap_size(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -185,6 +205,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
                 ..Default::default()
             },
+            Kind::GpuUpload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
         },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -200,14 +221,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_bytes);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_bytes);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_bytes > len {
+        free.insert(len, heap_bytes - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
+    let made = Heap { heap: heap.clone(), size: heap_bytes, free, free_bytes: heap_bytes - len, empty_since: None };
     let mut pool = pool(kind);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
@@ -251,7 +272,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card {
+        if matches!(kind, Kind::Card | Kind::GpuUpload) {
             h.empty_since = Some(crate::host::now_ms());
         }
         if pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
@@ -266,7 +287,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
 
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -276,7 +297,7 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
 }
 
-/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
+/// Releases cold, fully empty card / GPU-upload spares under local memory pressure.
 /// The pool lock covers the age check and removal, so a racing allocation
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
@@ -284,13 +305,16 @@ pub(crate) fn trim_idle_card_spare() {
         return;
     }
     let now = crate::host::now_ms();
-    let released = {
-        let mut pool = pool(Kind::Card);
-        pool.heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
-    };
-    release(Kind::Card, released);
+    for kind in [Kind::Card, Kind::GpuUpload] {
+        let released = {
+            let mut pool = pool(kind);
+            pool.heaps
+                .iter_mut()
+                .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+                .and_then(Option::take)
+        };
+        release(kind, released);
+    }
 }
 
 #[cfg(test)]
@@ -304,6 +328,121 @@ mod tests {
         assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
         assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
         assert!(!spare_idle(Some(6_001), 6_001));
+    }
+
+    #[test]
+    fn gpu_upload_placed_buffers_and_uav_aliases_on_hardware() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter; returns cleanly if unavailable.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(device) = device else { return };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: plain feature query into a zeroed struct of its own size.
+        let asked = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        if asked.is_err() || !options.GPUUploadHeapSupported.as_bool() {
+            return;
+        }
+
+        // 1. Sub-allocated placed GPU_UPLOAD scratch buffer -> Map -> verify heap type -> drop returns piece.
+        let b1 = buffer(
+            &device,
+            Kind::GpuUpload,
+            crate::hostmem::Pool::Bind,
+            4 << 20,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_NONE,
+        )
+        .expect("placed Kind::GpuUpload buffer (NONE) failed");
+        let mut heap_props = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: live placed resource.
+        unsafe { b1.GetHeapProperties(Some(&mut heap_props), None) }.expect("GetHeapProperties failed");
+        assert_eq!(heap_props.Type, D3D12_HEAP_TYPE_GPU_UPLOAD);
+        let mut p1 = std::ptr::null_mut();
+        // SAFETY: live GPU_UPLOAD placed buffer.
+        unsafe {
+            b1.Map(0, None, Some(&mut p1)).expect("Map on placed GPU_UPLOAD failed");
+            std::ptr::write_bytes(p1.cast::<u8>(), 0xA5, 4096);
+            b1.Unmap(0, None);
+        }
+        let before_given = COUNT[1].load(Ordering::Acquire);
+        drop(b1);
+        assert!(COUNT[1].load(Ordering::Acquire) > before_given, "dropping placed GPU_UPLOAD buffer must return piece");
+
+        // 2. Placed GPU_UPLOAD buffer with ALLOW_UNORDERED_ACCESS -> Map -> write -> drop.
+        let b2 = buffer(
+            &device,
+            Kind::GpuUpload,
+            crate::hostmem::Pool::Copies,
+            128 << 10,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+        .expect("placed Kind::GpuUpload buffer (ALLOW_UNORDERED_ACCESS) failed");
+        let mut p2 = std::ptr::null_mut();
+        // SAFETY: live GPU_UPLOAD UAV placed buffer.
+        unsafe {
+            b2.Map(0, None, Some(&mut p2)).expect("Map on placed GPU_UPLOAD UAV failed");
+            std::ptr::write_bytes(p2.cast::<u8>(), 0x5A, 4096);
+            b2.Unmap(0, None);
+        }
+        drop(b2);
+
+        // 3. Dedicated GPU_UPLOAD heap with offset=0 and offset=65536 placed UAV aliases (`fed_copy` + `on_element` pattern).
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 256 << 10,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        unsafe { device.CreateHeap(&heap_desc, &mut heap) }.expect("CreateHeap(GPU_UPLOAD) failed");
+        let heap = heap.expect("GPU_UPLOAD heap missing");
+        let uav_desc = |width: u64| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut base_res: Option<ID3D12Resource> = None;
+        let mut alias_res: Option<ID3D12Resource> = None;
+        let mut base_ptr = std::ptr::null_mut();
+        // SAFETY: live heap, intentionally aliased subresource placements (offset 0 and 65536) and write-combined Map.
+        unsafe {
+            device
+                .CreatePlacedResource(&heap, 0, &uav_desc(256 << 10), D3D12_RESOURCE_STATE_COMMON, None, &mut base_res)
+                .expect("CreatePlacedResource at offset 0 on GPU_UPLOAD failed");
+            let base_res = base_res.expect("base_res missing");
+            base_res.Map(0, None, Some(&mut base_ptr)).expect("Map on fed_copy GPU_UPLOAD buffer failed");
+            std::ptr::write_bytes(base_ptr.cast::<u8>(), 0x3C, 4096);
+            device
+                .CreatePlacedResource(
+                    &heap,
+                    65536,
+                    &uav_desc(192 << 10),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut alias_res,
+                )
+                .expect("CreatePlacedResource at offset 65536 (on_element alias) on GPU_UPLOAD failed");
+            base_res.Unmap(0, None);
+        }
+        drop(alias_res);
     }
 }
 
@@ -383,7 +522,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > most_size(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -486,7 +625,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > most_size(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
