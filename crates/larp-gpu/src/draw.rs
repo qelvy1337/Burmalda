@@ -419,6 +419,9 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    vrs_rate: Option<(u32, Option<[u32; 2]>)>,
+    vrs_image: Option<usize>,
+    vrs_bound: Option<ID3D12Resource>,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -2825,6 +2828,9 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            vrs_rate,
+            vrs_image,
+            vrs_bound,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -2901,6 +2907,9 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *vrs_rate = None;
+        *vrs_image = None;
+        *vrs_bound = None;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -3467,12 +3476,99 @@ impl State {
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         let next = [min, max];
-        if !self.pending_replay && self.depth_bounds.is_some_and(|cur| f32_array_eq(&cur, &next)) {
+        if depth_bounds_unchanged(self.pending_replay, self.depth_bounds, next) {
             return;
         }
         self.depth_bounds = Some(next);
         if !self.pending_replay {
             crate::draw::depth_bounds(list, min, max);
+        }
+    }
+
+    pub(crate) fn set_shading_rate(
+        &mut self,
+        list: &HostList,
+        base_rate: u32,
+        combiners: Option<[u32; 2]>,
+    ) {
+        if !crate::vrs::active() {
+            return;
+        }
+        let next = (base_rate, combiners);
+        if !self.pending_replay && self.vrs_rate == Some(next) {
+            return;
+        }
+        self.vrs_rate = Some(next);
+        if !self.pending_replay {
+            crate::vrs::set_shading_rate(list, base_rate, combiners);
+        }
+    }
+
+    pub(crate) fn set_shading_rate_image(
+        &mut self,
+        list: &HostList,
+        resource: crate::object::This,
+    ) {
+        if !crate::vrs::active() {
+            return;
+        }
+        let addr = resource as usize;
+        if !self.pending_replay
+            && addr == 0
+            && self.vrs_image == Some(0)
+            && self.vrs_bound.is_none()
+        {
+            return;
+        }
+        self.vrs_image = Some(addr);
+        if self.pending_replay {
+            self.vrs_bound = None;
+            return;
+        }
+        self.shading_rate_image(list, addr);
+    }
+
+    /// The size of the bound render target (else depth), for how many host
+    /// tiles a shading-rate image must cover; the first viewport's if none is
+    /// bound.
+    fn target_size(&self) -> Option<(u32, u32)> {
+        let bound = self
+            .targets
+            .iter()
+            .copied()
+            .find(|&a| a != 0)
+            .or((self.depth != 0).then_some(self.depth));
+        if let Some(addr) = bound
+            && let Some((copy, _)) = crate::resource::host_side(addr as crate::object::This)
+        {
+            // SAFETY: a plain query on a live resource.
+            let desc = unsafe { copy.texture.GetDesc() };
+            if desc.Width > 0 && desc.Height > 0 && desc.Width <= u64::from(u32::MAX) {
+                return Some((desc.Width as u32, desc.Height));
+            }
+        }
+        self.viewports.first().and_then(|vp| {
+            let w = vp.Width.round() as i64;
+            let h = vp.Height.round() as i64;
+            (w > 0 && h > 0).then_some((w as u32, h as u32))
+        })
+    }
+
+    fn shading_rate_image(&mut self, list: &HostList, resource: usize) {
+        const SHADING_RATE_SOURCE: u32 = 0x100_0000;
+        let copy =
+            crate::resource::host_side(resource as crate::object::This).map(|(copy, _)| copy);
+        if let Some(copy) = &copy {
+            list.uses(resource as crate::object::This, copy, SHADING_RATE_SOURCE);
+        }
+        let (downsampled, bound) =
+            crate::vrs::set_shading_rate_image(list, copy.as_ref(), self.target_size());
+        self.vrs_bound = bound;
+        if downsampled {
+            // The downsample pass set its own heap, compute root signature and pipeline.
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.host_heaps = [0; 2];
         }
     }
 
@@ -3554,6 +3650,14 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((rate, combiners)) = self.vrs_rate {
+            crate::vrs::set_shading_rate(list, rate, combiners);
+        }
+        if let Some(bound) = &self.vrs_bound {
+            crate::vrs::rebind_shading_rate_image(list, bound);
+        } else if let Some(image) = self.vrs_image {
+            self.shading_rate_image(list, image);
         }
     }
 
@@ -8801,6 +8905,11 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
+#[inline]
+fn depth_bounds_unchanged(pending_replay: bool, current: Option<[f32; 2]>, next: [f32; 2]) -> bool {
+    !pending_replay && current.is_some_and(|cur| f32_array_eq(&cur, &next))
+}
+
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
@@ -8965,6 +9074,54 @@ mod tests {
         assert!(!s.dirty_targets);
         assert!(!s.topology_set);
         assert_eq!(s.topology, 0);
+    }
+
+    #[test]
+    fn depth_bounds_dedup_and_vrs_state_reset() {
+        // #151: bit-exact depth_bounds deduplication respects pending_replay and IEEE-754 bits.
+        assert!(!depth_bounds_unchanged(false, None, [0.0, 1.0]));
+        assert!(depth_bounds_unchanged(false, Some([0.0, 1.0]), [0.0, 1.0]));
+        assert!(!depth_bounds_unchanged(
+            false,
+            Some([0.0, 1.0]),
+            [-0.0, 1.0]
+        ));
+        assert!(!depth_bounds_unchanged(
+            false,
+            Some([0.0, 1.0]),
+            [0.25, 0.75]
+        ));
+        assert!(depth_bounds_unchanged(
+            false,
+            Some([f32::NAN, 1.0]),
+            [f32::NAN, 1.0]
+        ));
+        assert!(!depth_bounds_unchanged(true, Some([0.0, 1.0]), [0.0, 1.0]));
+
+        // `State` implements `Drop` (`..State::default()` is rejected by E0509).
+        let mut s = State::default();
+        s.clear();
+        s.depth_bounds = Some([0.1, 0.9]);
+        s.vrs_rate = Some((crate::vrs::SHADING_RATE_2X2, Some([1, 3])));
+        s.vrs_image = Some(0x1000);
+        s.pending_replay = false;
+
+        // Marking replay preserves recorded depth_bounds and VRS state for flush_replay.
+        s.mark_replay_needed(false);
+        assert!(s.pending_replay);
+        assert_eq!(s.depth_bounds, Some([0.1, 0.9]));
+        assert_eq!(
+            s.vrs_rate,
+            Some((crate::vrs::SHADING_RATE_2X2, Some([1, 3])))
+        );
+        assert_eq!(s.vrs_image, Some(0x1000));
+
+        // Reset/clear drops depth_bounds and all VRS fields.
+        s.clear();
+        assert_eq!(s.depth_bounds, None);
+        assert_eq!(s.vrs_rate, None);
+        assert_eq!(s.vrs_image, None);
+        assert!(s.vrs_bound.is_none());
     }
 }
 
