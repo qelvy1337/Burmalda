@@ -516,8 +516,9 @@ struct Inputs {
 }
 
 /// A slot with no references outside the pool is safe to write again.
-/// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
-const COPY_SLOTS: usize = 12;
+/// Sized for record-ahead lists, submitted inputs, and tight VRAM budgets.
+const COPY_SLOTS: usize = 8;
+const MAX_PENDING: usize = 4;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 #[derive(Debug, PartialEq, Eq)]
@@ -697,7 +698,7 @@ fn pending_input(title_list: This, inputs: Option<Inputs>) {
     // A list recorded again without having been submitted, and lists the
     // title threw away.
     pending.retain(|(k, _)| *k != key);
-    if pending.len() >= 8 {
+    if pending.len() >= MAX_PENDING {
         pending.remove(0);
         UNSUBMITTED.fetch_add(1, Relaxed);
     }
@@ -1275,6 +1276,29 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
     }
 }
 
+/// Clears pending/submitted inputs for a transient pause while trimming idle
+/// copy slots above 6 only on tight-budget GPUs.
+fn clear_pending_inputs() {
+    {
+        let mut pending = held(&PENDING);
+        pending.clear();
+        PENDING_ANY.store(false, Relaxed);
+        *held(&SUBMITTED) = None;
+    }
+    if crate::cardmem::tight_budget() {
+        let mut pool = held(&COPIES);
+        let mut total = pool.len();
+        pool.retain(|copies| {
+            if total > 6 && Arc::strong_count(copies) == 1 {
+                total -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
     {
@@ -1425,6 +1449,7 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        clear_pending_inputs();
         false
     };
     if plain {
@@ -1714,6 +1739,7 @@ fn streamline_frame(
         counter.fetch_add(1, Relaxed);
         *earlier = None;
         crate::streamline::dlssg(false, count);
+        clear_pending_inputs();
         false
     };
     if plain {
