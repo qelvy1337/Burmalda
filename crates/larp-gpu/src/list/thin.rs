@@ -1252,6 +1252,8 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+const SHADING_RATE: u64 = after(22);
+const SHADING_RATE_IMAGE: u64 = after(23);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1635,6 +1637,43 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+#[inline]
+fn pack_shading_rate(base_rate: u32, combiners: Option<[u32; 2]>) -> [u64; 2] {
+    let (has, c0, c1) = match combiners {
+        Some([a, b]) => (1u32, a, b),
+        None => (0u32, 0u32, 0u32),
+    };
+    [
+        u64::from(base_rate) | (u64::from(has) << 32),
+        u64::from(c0) | (u64::from(c1) << 32),
+    ]
+}
+
+#[inline]
+fn unpack_shading_rate(w: &[u64]) -> (u32, Option<[u32; 2]>) {
+    let base_rate = w[0] as u32;
+    let combiners = ((w[0] >> 32) != 0).then_some([w[1] as u32, (w[1] >> 32) as u32]);
+    (base_rate, combiners)
+}
+
+extern "system" fn shading_rate(this: This, base_rate: u32, combiners: *const [u32; 2]) {
+    if !crate::vrs::active() {
+        return;
+    }
+    // SAFETY: null, or two dwords on the title's stack; copied by value before deferring.
+    let combiners = unsafe { combiners.as_ref().copied() };
+    front(this).put(SHADING_RATE, &pack_shading_rate(base_rate, combiners));
+}
+
+extern "system" fn shading_rate_image(this: This, image: This) {
+    if !crate::vrs::active() {
+        return;
+    }
+    let f = front(this);
+    f.retain(image);
+    f.put(SHADING_RATE_IMAGE, &[image as u64]);
+}
+
 // ---------------------------------------------------------------------------
 // The calls made of the words.
 
@@ -1765,6 +1804,16 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     at(w, 2 + 2 * step, boxed),
                 );
             }
+            SHADING_RATE => {
+                let (base_rate, combiners) = unpack_shading_rate(w);
+                let ptr = combiners
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref);
+                state::shading_rate(list, base_rate, ptr);
+            }
+            SHADING_RATE_IMAGE => {
+                state::shading_rate_image(list, w[0] as This);
+            }
             _ => {}
         }
     }
@@ -1789,7 +1838,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 56] = [
+const MINE: [(usize, *const ()); 57] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1838,6 +1887,8 @@ const MINE: [(usize, *const ()); 56] = [
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
+    (124, shading_rate as *const ()),
+    (125, shading_rate_image as *const ()),
     (127, dispatch_mesh as *const ()),
     (129, sync_cache as *const ()),
     (130, sync_wait as *const ()),
@@ -1847,7 +1898,6 @@ const MINE: [(usize, *const ()); 56] = [
     (33, super::ignored_state as *const ()),
     (34, super::ignored_state as *const ()),
     (73, super::ignored_state as *const ()),
-    (124, super::ignored_state as *const ()),
 ];
 
 #[cfg(test)]
@@ -1937,6 +1987,37 @@ mod table_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shading_rate_pack_unpack_and_inactive_fast_path() {
+        for (rate, combiners) in [
+            (0u32, None),
+            (crate::vrs::SHADING_RATE_2X2, Some([1, 3])),
+            (crate::vrs::SHADING_RATE_4X4, Some([0, 4])),
+            (u32::MAX, Some([u32::MAX, 0x1234_5678])),
+        ] {
+            let packed = pack_shading_rate(rate, combiners);
+            assert_eq!(unpack_shading_rate(&packed), (rate, combiners));
+        }
+
+        // Table entries for both console layouts point to thin's VRS wrappers.
+        let older = table(false);
+        assert_eq!(older[124], shading_rate as *const ());
+        assert_eq!(older[125], shading_rate_image as *const ());
+        let newer = table(true);
+        assert_eq!(newer[126], shading_rate as *const ());
+        assert_eq!(newer[127], shading_rate_image as *const ());
+
+        // With VRS inactive (no host device / opt-in default false), both wrappers return
+        // immediately without touching `front(this)` or emitting any words.
+        assert!(!crate::vrs::active());
+        shading_rate(
+            std::ptr::null(),
+            crate::vrs::SHADING_RATE_2X2,
+            std::ptr::null(),
+        );
+        shading_rate_image(std::ptr::null(), std::ptr::null());
     }
 }
 

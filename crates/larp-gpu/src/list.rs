@@ -2221,6 +2221,26 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    pub(super) extern "system" fn shading_rate(
+        this: This,
+        base_rate: u32,
+        combiners: *const [u32; 2],
+    ) {
+        if !crate::vrs::active() {
+            return;
+        }
+        // SAFETY: null, or two dwords of the title's.
+        let combiners = unsafe { combiners.as_ref().copied() };
+        with_state(this, |list, s| {
+            s.set_shading_rate(list, base_rate, combiners)
+        });
+    }
+    pub(super) extern "system" fn shading_rate_image(this: This, image: This) {
+        if !crate::vrs::active() {
+            return;
+        }
+        with_state(this, |list, s| s.set_shading_rate_image(list, image));
+    }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
@@ -2816,7 +2836,7 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 53] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2867,8 +2887,9 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
-    (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
+    (124, state::shading_rate as *const ()),       // 0x3e0 shading rate
+    (125, state::shading_rate_image as *const ()), // 0x3e8 shading rate image
+    (127, state::dispatch_mesh as *const ()),      // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
@@ -2993,3 +3014,21 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod shading_rate_tests {
+    use super::*;
+
+    #[test]
+    fn shading_rate_slots_match_console_and_newer_tables() {
+        let older = list_table(false);
+        assert_eq!(older[124], state::shading_rate as *const ());
+        assert_eq!(older[125], state::shading_rate_image as *const ());
+        assert_eq!(older[127], state::dispatch_mesh as *const ());
+
+        let newer = list_table(true);
+        assert_eq!(newer[126], state::shading_rate as *const ());
+        assert_eq!(newer[127], state::shading_rate_image as *const ());
+        assert_eq!(newer[129], state::dispatch_mesh as *const ());
+    }
+}
