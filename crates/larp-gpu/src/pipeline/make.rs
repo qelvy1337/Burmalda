@@ -55,7 +55,7 @@ pub(crate) struct Pending {
     warmed: AtomicBool,
     /// Last `hot::current_epoch()` in which a draw touched this graphics PSO (`0` = untouched).
     hot_epoch: AtomicU32,
-    /// Created as a live object during startup Hot-Set prewarm (`bulk_building`).
+    /// Created as a live object during startup Hot-Set prewarm.
     prewarmed_hot: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
@@ -179,11 +179,12 @@ impl Pending {
         // asking for it since makes it now; one asking later finds it released.
         let is_compute = self.computes();
         let is_requested = self.asked.load(Ordering::Relaxed) != u64::MAX;
-        let hot_candidate = !is_compute
-            && !is_requested
-            && bulk_building()
-            && self.hot_key.is_some_and(|k| hot::is_startup_hot(&k))
-            && can_prewarm_hot_slot();
+        let hot_candidate = should_prewarm_hot(
+            is_compute,
+            is_requested,
+            self.hot_key.is_some_and(|k| hot::is_startup_hot(&k)),
+            can_prewarm_hot_slot(),
+        );
         let warming = !is_compute && !is_requested && !hot_candidate;
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
@@ -468,6 +469,21 @@ pub(crate) fn hot_stats() -> (u64, u64, u64, u64) {
     )
 }
 
+#[inline]
+fn should_prewarm_hot(
+    is_compute: bool,
+    is_requested: bool,
+    is_startup_hot: bool,
+    slot_ok: bool,
+) -> bool {
+    !is_compute && !is_requested && is_startup_hot && slot_ok
+}
+
+#[inline]
+fn headroom_meets_min_commit(avail_pagefile: u64, avail_phys: u64, min_commit: u64) -> bool {
+    avail_pagefile.min(avail_phys) >= min_commit
+}
+
 fn can_prewarm_hot_slot() -> bool {
     if !hot::enabled() || HOT_PREWARM_EXHAUSTED.load(Ordering::Relaxed) {
         return false;
@@ -477,20 +493,21 @@ fn can_prewarm_hot_slot() -> bool {
         return false;
     }
     let min_commit = hot::min_commit_bytes();
-    if min_commit > 0 && count > 0 {
-        static CHECK_STEP: AtomicU64 = AtomicU64::new(0);
+    if min_commit > 0 {
+        static CHECK_STEP: AtomicU64 = AtomicU64::new(u64::MAX);
         let bucket = count >> 6;
         if CHECK_STEP.swap(bucket, Ordering::Relaxed) != bucket {
-            if let Some(avail) = avail_memory_headroom().map(|(commit, phys)| commit.min(phys))
-                && avail < min_commit
+            if let Some((commit, phys)) = avail_memory_headroom()
+                && !headroom_meets_min_commit(commit, phys, min_commit)
             {
+                let avail = commit.min(phys);
                 HOT_PREWARM_EXHAUSTED.store(true, Ordering::Relaxed);
                 PREWARM_SKIPPED_COMMIT.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     avail_mb = avail >> 20,
                     min_commit_mb = min_commit >> 20,
                     prewarmed = count,
-                    "hot_pso: commit/RAM headroom below threshold; stopping further menu prewarm gracefully"
+                    "hot_pso: commit/RAM headroom below threshold; stopping further prewarm gracefully"
                 );
                 return false;
             }
@@ -2512,5 +2529,20 @@ mod tests {
         assert_eq!(q.active_total, 0);
         assert_eq!(q.active_requested, 0);
         assert_eq!(q.active_queued, 0);
+    }
+
+    #[test]
+    fn hot_prewarm_headroom_and_non_bulk_eligibility() {
+        let min_commit = 4096 * (1 << 20);
+        assert!(headroom_meets_min_commit(min_commit, min_commit, min_commit));
+        assert!(!headroom_meets_min_commit(min_commit - 1, min_commit * 2, min_commit));
+        assert!(!headroom_meets_min_commit(min_commit * 2, min_commit - 1, min_commit));
+
+        // Prewarm eligibility is independent of bulk_building().
+        assert!(should_prewarm_hot(false, false, true, true));
+        assert!(!should_prewarm_hot(true, false, true, true));
+        assert!(!should_prewarm_hot(false, true, true, true));
+        assert!(!should_prewarm_hot(false, false, false, true));
+        assert!(!should_prewarm_hot(false, false, true, false));
     }
 }

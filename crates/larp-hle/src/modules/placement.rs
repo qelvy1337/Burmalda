@@ -84,6 +84,148 @@ fn hybrid_placement_on() -> bool {
     })
 }
 
+pub(crate) fn parse_bg_ecores_enabled(bg_ecores: Option<&str>, larp_cores: Option<&str>) -> bool {
+    if larp_cores.is_some_and(|v| v.trim().eq_ignore_ascii_case("free")) {
+        return false;
+    }
+    match bg_ecores.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => false,
+            "1" | "on" | "true" | "yes" => true,
+            _ => {
+                tracing::warn!(
+                    value = v,
+                    "thread placement: unknown LARP_BG_ECORES value; defaulting to enabled"
+                );
+                true
+            }
+        },
+    }
+}
+
+/// Whether dynamic background E-core pinning is active (`LARP_BG_ECORES`, default `true`;
+/// `0`/`off`/`false`/`no` or `LARP_CORES=free` disables for A/B testing).
+pub fn bg_ecores_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let enabled = parse_bg_ecores_enabled(
+            std::env::var("LARP_BG_ECORES").ok().as_deref(),
+            std::env::var("LARP_CORES").ok().as_deref(),
+        );
+        if !enabled {
+            tracing::info!(
+                "thread placement: background E-core pinning disabled (LARP_BG_ECORES / LARP_CORES=free)"
+            );
+        }
+        enabled
+    });
+    *ON
+}
+
+pub(crate) fn parse_process_priority_above_normal(priority: Option<&str>) -> bool {
+    match priority.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "above_normal" | "1" | "on" | "true" | "yes" => true,
+            "normal" | "0" | "off" | "false" | "no" => false,
+            _ => {
+                tracing::warn!(
+                    value = v,
+                    "thread placement: unknown LARP_PROCESS_PRIORITY value; defaulting to above_normal"
+                );
+                true
+            }
+        },
+    }
+}
+
+/// Sets process priority class to `ABOVE_NORMAL_PRIORITY_CLASS` once per process
+/// (`LARP_PROCESS_PRIORITY`, default `'above_normal'`; `'normal'`/`'0'`/`'off'`/`'false'`/`'no'` disables for A/B).
+pub fn configure_process_priority() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !parse_process_priority_above_normal(std::env::var("LARP_PROCESS_PRIORITY").ok().as_deref()) {
+            tracing::info!("thread placement: process priority class kept normal (LARP_PROCESS_PRIORITY)");
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+            };
+            // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle.
+            let ok = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
+            if ok != 0 {
+                tracing::info!("thread placement: set process priority class to ABOVE_NORMAL_PRIORITY_CLASS");
+            } else {
+                tracing::warn!(
+                    error = %std::io::Error::last_os_error(),
+                    "thread placement: failed to set ABOVE_NORMAL_PRIORITY_CLASS"
+                );
+            }
+        }
+    });
+}
+
+/// Disables Windows EcoQoS (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) and timer
+/// resolution throttling (`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`) once per process.
+pub fn configure_process_power() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var("LARP_DISABLE_POWER_THROTTLING").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        }) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+            };
+            // Apply flags separately so Windows 10 (without IGNORE_TIMER_RESOLUTION)
+            // still applies the EXECUTION_SPEED opt-out cleanly.
+            let mut applied_exec = false;
+            let mut applied_timer = false;
+            for flag in [
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            ] {
+                let state = PROCESS_POWER_THROTTLING_STATE {
+                    Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask: flag,
+                    StateMask: 0,
+                };
+                // SAFETY: `state` matches `PROCESS_POWER_THROTTLING_STATE` layout and size.
+                let ok = unsafe {
+                    SetProcessInformation(
+                        GetCurrentProcess(),
+                        ProcessPowerThrottling,
+                        (&raw const state).cast::<c_void>(),
+                        std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                    )
+                };
+                if ok != 0 {
+                    if flag == PROCESS_POWER_THROTTLING_EXECUTION_SPEED {
+                        applied_exec = true;
+                    } else {
+                        applied_timer = true;
+                    }
+                }
+            }
+            if applied_exec || applied_timer {
+                tracing::info!(
+                    execution_speed_opt_out = applied_exec,
+                    ignore_timer_resolution = applied_timer,
+                    "thread placement: configured process power throttling opt-out"
+                );
+            }
+        }
+    });
+}
+
 /// Pure platform-independent snapshot of a logical CPU from `SYSTEM_CPU_SET_INFORMATION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuSetNode {
@@ -327,6 +469,30 @@ impl PlacementPlan {
             && self.background_ids.as_ref().is_some_and(|v| !v.is_empty())
     }
 
+    pub fn bg_ecore_ids(&self) -> &[u32] {
+        if self.has_disjoint_background() {
+            self.background_ids.as_deref().unwrap_or(&[])
+        } else {
+            &[]
+        }
+    }
+
+    pub fn bg_ecore_count(&self) -> usize {
+        if self.has_disjoint_background() {
+            self.bg_phys_cores
+        } else {
+            0
+        }
+    }
+
+    pub fn bg_cluster_stride(&self) -> &[ProcessorNumber] {
+        if self.has_disjoint_background() {
+            &self.bg_cluster_stride
+        } else {
+            &[]
+        }
+    }
+
     pub fn fast_strided(&self) -> Vec<ProcessorNumber> {
         let mut out = Vec::with_capacity(self.fast_pass1.len() + self.fast_pass2.len());
         out.extend_from_slice(&self.fast_pass1);
@@ -503,7 +669,7 @@ pub fn set_pipeline_worker_phase(phase: larp_gpu::PipelineWorkerPhase) {
         }
         let plan = global_plan();
         let hybrid_enabled = mode() == Mode::Fast && hybrid_placement_on() && !plan.all_ids.is_empty();
-        let disjoint_bg = hybrid_enabled && plan.has_disjoint_background();
+        let disjoint_bg = hybrid_enabled && bg_ecores_enabled() && plan.has_disjoint_background();
         let (want_cpuset, want_prio, want_qos) = resolve_worker_policy(disjoint_bg, hybrid_enabled, phase);
         let thread = unsafe { GetCurrentThread() };
 
@@ -574,7 +740,66 @@ pub fn set_pipeline_worker_phase(phase: larp_gpu::PipelineWorkerPhase) {
     }
 }
 
-/// Soft background placement for `blobs` / `drivercache` workers on disjoint E-cores/CCD1.
+/// Background E-core CPU Set IDs from [`PlacementPlan`], or empty when `LARP_BG_ECORES`
+/// is disabled or the host has no disjoint background tier.
+pub fn background_ecore_ids() -> &'static [u32] {
+    if !bg_ecores_enabled() {
+        return &[];
+    }
+    global_plan().bg_ecore_ids()
+}
+
+/// Physical background E-core count from [`PlacementPlan`] (`0` when disabled or homogeneous).
+pub fn background_ecore_count() -> usize {
+    if !bg_ecores_enabled() {
+        return 0;
+    }
+    global_plan().bg_ecore_count()
+}
+
+/// Cluster-strided logical processor order across background E-cores from [`PlacementPlan`],
+/// or empty when `LARP_BG_ECORES` is disabled or the host has no disjoint background tier.
+pub fn background_cluster_stride() -> &'static [ProcessorNumber] {
+    if !bg_ecores_enabled() {
+        return &[];
+    }
+    global_plan().bg_cluster_stride()
+}
+
+/// Pins the calling background thread (audio/DSP/etc.) to dynamic background E-cores via
+/// `SetThreadSelectedCpuSets` and sets a cluster-strided `SetThreadIdealProcessorEx` hint
+/// when `LARP_BG_ECORES` is enabled, without altering the caller's thread priority.
+pub fn pin_background_worker(worker: usize) {
+    if mode() != Mode::Fast || !hybrid_placement_on() || !bg_ecores_enabled() {
+        return;
+    }
+    let plan = global_plan();
+    if !plan.has_disjoint_background() {
+        return;
+    }
+    let thread = current_thread();
+    if let Some(bg) = plan.background_ids.as_deref().filter(|ids| !ids.is_empty()) {
+        set_thread_cpu_sets(thread, bg);
+    }
+    if !plan.bg_cluster_stride.is_empty() {
+        let rev = plan.bg_cluster_stride.len() - 1 - (worker % plan.bg_cluster_stride.len());
+        set_ideal_processor(thread, plan.bg_cluster_stride[rev]);
+    }
+}
+
+/// Pins the calling background thread to dynamic background E-cores via `SetThreadSelectedCpuSets`
+/// when `LARP_BG_ECORES` is enabled, without altering thread priority or QoS.
+pub fn pin_background_thread() {
+    if mode() != Mode::Fast || !hybrid_placement_on() || !bg_ecores_enabled() {
+        return;
+    }
+    let bg = background_ecore_ids();
+    if !bg.is_empty() {
+        set_thread_cpu_sets(current_thread(), bg);
+    }
+}
+
+/// Soft background placement for `blobs` / `drivercache` / `reaper` workers on disjoint E-cores/CCD1.
 pub fn background_heavy_thread() {
     #[cfg(windows)]
     unsafe {
@@ -584,7 +809,7 @@ pub fn background_heavy_thread() {
             THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, ThreadPowerThrottling,
         };
         let thread = GetCurrentThread();
-        if mode() == Mode::Fast && hybrid_placement_on() {
+        if mode() == Mode::Fast && hybrid_placement_on() && bg_ecores_enabled() {
             let plan = global_plan();
             if plan.has_disjoint_background()
                 && let Some(bg) = plan.background_ids.as_deref().filter(|ids| !ids.is_empty())
@@ -897,6 +1122,8 @@ fn mode() -> Mode {
 /// (`CpuSets` + `IdealProcessorEx` by default, or legacy `SetThreadAffinityMask`
 /// with `LARP_PLACEMENT_API=affinity`). Called once before any title code runs.
 pub fn start() {
+    configure_process_power();
+    configure_process_priority();
     larp_gpu::on_pipeline_worker_phase(set_pipeline_worker_phase);
     larp_gpu::on_background_thread(background_heavy_thread);
     larp_gpu::on_frame_role(frame_role);
@@ -913,6 +1140,7 @@ pub fn start() {
             fast_phys = plan.fast_phys_cores,
             fast_smt = plan.fast_smt_threads,
             bg_phys = plan.bg_phys_cores,
+            bg_ecores = bg_ecores_enabled(),
             "thread placement: SetThreadSelectedCpuSets + SetThreadIdealProcessorEx active"
         );
         larp_gpu::on_frame_thread(frame_thread);
@@ -1112,7 +1340,7 @@ fn frame_role(role: larp_gpu::FrameRole) {
             }
         }
         larp_gpu::FrameRole::Helper(idx) => {
-            if plan.has_disjoint_background() && plan.bg_phys_cores >= 4 && !plan.bg_cluster_stride.is_empty() {
+            if bg_ecores_enabled() && plan.has_disjoint_background() && plan.bg_phys_cores >= 4 && !plan.bg_cluster_stride.is_empty() {
                 if let Some(bg) = plan.background_ids.as_deref() {
                     set_thread_cpu_sets(thread, bg);
                 }
@@ -1135,7 +1363,8 @@ fn frame_role(role: larp_gpu::FrameRole) {
 
 fn list_worker(index: usize, _total: usize) {
     let plan = global_plan();
-    let Some(decision) = decide_list_placement(plan, mode(), placement_api(), list_domain(), index) else {
+    let domain = if bg_ecores_enabled() { list_domain() } else { ListDomain::Fast };
+    let Some(decision) = decide_list_placement(plan, mode(), placement_api(), domain, index) else {
         return;
     };
     let thread = current_thread();
@@ -1177,7 +1406,7 @@ pub(crate) fn dstorage_worker(index: usize) {
     }
     let plan = global_plan();
     let thread = current_thread();
-    if plan.has_disjoint_background() && plan.bg_phys_cores >= 4 && !plan.bg_cluster_stride.is_empty() {
+    if bg_ecores_enabled() && plan.has_disjoint_background() && plan.bg_phys_cores >= 4 && !plan.bg_cluster_stride.is_empty() {
         if let Some(bg) = plan.background_ids.as_deref() {
             set_thread_cpu_sets(thread, bg);
         }
@@ -1196,7 +1425,7 @@ pub(crate) fn audio_worker_hint(worker: usize) {
     }
     let plan = global_plan();
     let thread = current_thread();
-    if plan.has_disjoint_background() && plan.bg_phys_cores >= 8 && !plan.bg_cluster_stride.is_empty() {
+    if bg_ecores_enabled() && plan.has_disjoint_background() && plan.bg_phys_cores >= 8 && !plan.bg_cluster_stride.is_empty() {
         let rev = plan.bg_cluster_stride.len() - 1 - (worker % plan.bg_cluster_stride.len());
         set_ideal_processor(thread, plan.bg_cluster_stride[rev]);
     } else if !plan.fast_pass2.is_empty() {
@@ -1592,18 +1821,21 @@ fn title_priority_max() -> Option<i32> {
     })
 }
 
-/// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
-/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
-/// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
-/// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
+/// Applies [`super::kernel::apply_thread_priority_floor`] (`LARP_OPT_KERNEL_PRIO_FLOOR`)
+/// to elevate `IDLE`/`LOWEST` requests to `BELOW_NORMAL` (`-1`), and clamps non-realtime
+/// title `SetThreadPriority` requests to [`title_priority_max`] so high-priority Xbox
+/// worker threads cannot starve D3D12/submit threads on 6C/12T, while ALWAYS preserving
+/// `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's real-time audio mixer never
+/// drops below audio priority (fixes v0.5.0 audio crackle).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
-        priority
+    let floored = super::kernel::apply_thread_priority_floor(priority);
+    let clamped = if floored >= THREAD_PRIORITY_TIME_CRITICAL {
+        floored
     } else {
         match title_priority_max() {
-            Some(max_p) if priority > max_p => max_p,
-            _ => priority,
+            Some(max_p) if floored > max_p => max_p,
+            _ => floored,
         }
     };
     host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped)
@@ -1903,5 +2135,96 @@ mod tests {
         );
         assert_ne!(current_thread_mask(current_thread()), 0);
         assert_eq!(current_thread_mask(std::ptr::null_mut()), 0);
+    }
+
+    #[test]
+    fn target_rigs_13900kf_and_14700kf_dynamic_ecores() {
+        use super::{ProcessorNumber, dstorage_worker_count_for};
+
+        // PC #1: i9-13900KF (8P/16T + 16E in 4 E-clusters = 32T)
+        let r13900kf = PlacementPlan::from_nodes(&mock_nodes(8, 2, 16, 16));
+        assert_eq!(r13900kf.kind, TopologyKind::IntelHybrid);
+        assert!(r13900kf.has_disjoint_background());
+        assert_eq!(r13900kf.fast_phys_cores, 8);
+        assert_eq!(r13900kf.fast_smt_threads, 8);
+        assert_eq!(r13900kf.bg_ecore_count(), 16);
+        assert_eq!(r13900kf.bg_ecore_ids().len(), 16);
+        assert_eq!(r13900kf.all_ids.len(), 32);
+        assert!(r13900kf.fast_ids.iter().all(|id| !r13900kf.bg_ecore_ids().contains(id)));
+        // 4 E-clusters of 4 cores each starting at LP 16: 16, 20, 24, 28, 17, 21, 25, 29...
+        assert_eq!(r13900kf.bg_cluster_stride().len(), 16);
+        assert_eq!(
+            &r13900kf.bg_cluster_stride()[..8],
+            &[
+                ProcessorNumber { group: 0, number: 16, reserved: 0 },
+                ProcessorNumber { group: 0, number: 20, reserved: 0 },
+                ProcessorNumber { group: 0, number: 24, reserved: 0 },
+                ProcessorNumber { group: 0, number: 28, reserved: 0 },
+                ProcessorNumber { group: 0, number: 17, reserved: 0 },
+                ProcessorNumber { group: 0, number: 21, reserved: 0 },
+                ProcessorNumber { group: 0, number: 25, reserved: 0 },
+                ProcessorNumber { group: 0, number: 29, reserved: 0 },
+            ]
+        );
+        assert_eq!(dstorage_worker_count_for(&r13900kf, super::Mode::Fast, 12, 32), 6);
+
+        // PC #2: i7-14700KF (8P/16T + 12E in 3 E-clusters = 28T)
+        let r14700kf = PlacementPlan::from_nodes(&mock_nodes(8, 2, 12, 12));
+        assert_eq!(r14700kf.kind, TopologyKind::IntelHybrid);
+        assert!(r14700kf.has_disjoint_background());
+        assert_eq!(r14700kf.fast_phys_cores, 8);
+        assert_eq!(r14700kf.fast_smt_threads, 8);
+        assert_eq!(r14700kf.bg_ecore_count(), 12);
+        assert_eq!(r14700kf.bg_ecore_ids().len(), 12);
+        assert_eq!(r14700kf.all_ids.len(), 28);
+        assert!(r14700kf.fast_ids.iter().all(|id| !r14700kf.bg_ecore_ids().contains(id)));
+        // 3 E-clusters of 4 cores each starting at LP 16: 16, 20, 24, 17, 21, 25...
+        assert_eq!(r14700kf.bg_cluster_stride().len(), 12);
+        assert_eq!(
+            &r14700kf.bg_cluster_stride()[..6],
+            &[
+                ProcessorNumber { group: 0, number: 16, reserved: 0 },
+                ProcessorNumber { group: 0, number: 20, reserved: 0 },
+                ProcessorNumber { group: 0, number: 24, reserved: 0 },
+                ProcessorNumber { group: 0, number: 17, reserved: 0 },
+                ProcessorNumber { group: 0, number: 21, reserved: 0 },
+                ProcessorNumber { group: 0, number: 25, reserved: 0 },
+            ]
+        );
+        assert_eq!(dstorage_worker_count_for(&r14700kf, super::Mode::Fast, 12, 28), 6);
+    }
+
+    #[test]
+    fn ab_env_flags_parse_explicit_toggles() {
+        use super::{parse_bg_ecores_enabled, parse_process_priority_above_normal};
+
+        // LARP_PROCESS_PRIORITY
+        assert!(parse_process_priority_above_normal(None));
+        assert!(parse_process_priority_above_normal(Some("")));
+        assert!(parse_process_priority_above_normal(Some("above_normal")));
+        assert!(parse_process_priority_above_normal(Some("1")));
+        assert!(parse_process_priority_above_normal(Some("on")));
+        assert!(parse_process_priority_above_normal(Some("true")));
+        assert!(parse_process_priority_above_normal(Some("yes")));
+        assert!(!parse_process_priority_above_normal(Some("normal")));
+        assert!(!parse_process_priority_above_normal(Some(" NORMAL ")));
+        assert!(!parse_process_priority_above_normal(Some("0")));
+        assert!(!parse_process_priority_above_normal(Some("off")));
+        assert!(!parse_process_priority_above_normal(Some("false")));
+        assert!(!parse_process_priority_above_normal(Some("no")));
+
+        // LARP_BG_ECORES
+        assert!(parse_bg_ecores_enabled(None, None));
+        assert!(parse_bg_ecores_enabled(Some("1"), None));
+        assert!(parse_bg_ecores_enabled(Some("on"), None));
+        assert!(parse_bg_ecores_enabled(Some("true"), None));
+        assert!(parse_bg_ecores_enabled(Some("yes"), None));
+        assert!(!parse_bg_ecores_enabled(Some("0"), None));
+        assert!(!parse_bg_ecores_enabled(Some("off"), None));
+        assert!(!parse_bg_ecores_enabled(Some("false"), None));
+        assert!(!parse_bg_ecores_enabled(Some("no"), None));
+        assert!(!parse_bg_ecores_enabled(None, Some("free")));
+        assert!(!parse_bg_ecores_enabled(Some("1"), Some(" FREE ")));
+        assert!(parse_bg_ecores_enabled(Some("1"), Some("fast")));
     }
 }

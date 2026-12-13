@@ -2,8 +2,8 @@
 //!
 //! Tracks only graphics pipelines that are actually bound/drawn during gameplay
 //! so the next startup pre-creates those live `ID3D12PipelineState` objects from
-//! their cached blobs in memory during the menu hold (`bulk_building() == true`),
-//! avoiding in-world `CreateGraphicsPipelineState` / `nvwgf2umx` lock storms.
+//! their cached blobs in memory, avoiding in-world `CreateGraphicsPipelineState` /
+//! `nvwgf2umx` lock storms.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -18,7 +18,7 @@ const VERSION: u32 = 1;
 const HEADER_LEN: usize = 28;
 const DEFAULT_MAX_HOT_PSO: usize = 8000;
 const MAX_CAP_CLAMP: usize = 20_000;
-const DEFAULT_MIN_COMMIT_MB: u64 = 2048;
+const DEFAULT_MIN_COMMIT_MB: u64 = 4096;
 const EARLY_SAVE_HITS: usize = 256;
 
 static STARTUP_HOT: OnceLock<HashMap<HotKey, u32>> = OnceLock::new();
@@ -50,7 +50,7 @@ pub(crate) fn max_hot_pso() -> usize {
     })
 }
 
-/// Minimum available Windows commit memory (bytes) required to continue menu prewarm (`LARP_HOT_PSO_MIN_COMMIT_MB`, default `2048`).
+/// Minimum available `min(avail_pagefile, avail_phys)` headroom (bytes) required to continue hot prewarm (`LARP_HOT_PSO_MIN_COMMIT_MB`, default `4096`).
 pub(crate) fn min_commit_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -514,5 +514,11 @@ mod tests {
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn defaults_preserve_cap_8000_and_commit_guard_4096_mb() {
+        assert_eq!(DEFAULT_MAX_HOT_PSO, 8000);
+        assert_eq!(DEFAULT_MIN_COMMIT_MB, 4096);
     }
 }
