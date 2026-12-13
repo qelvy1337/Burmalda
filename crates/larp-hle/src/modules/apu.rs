@@ -327,6 +327,7 @@ fn workers() -> &'static [Arc<ApuWorkerQueue>] {
                 std::thread::Builder::new()
                     .name(format!("larp-apu-{i}"))
                     .spawn(move || {
+                        crate::modules::placement::pin_background_worker(i);
                         raise_priority();
                         let mut batch = Vec::with_capacity(8);
                         loop {

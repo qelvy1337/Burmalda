@@ -470,6 +470,63 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+
+fn parse_kernel_prio_floor(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => {
+                tracing::warn!(
+                    value = v,
+                    "kernel: unknown LARP_OPT_KERNEL_PRIO_FLOOR value; defaulting to enabled"
+                );
+                true
+            }
+        },
+    }
+}
+
+fn kernel_prio_floor_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = parse_kernel_prio_floor(std::env::var("LARP_OPT_KERNEL_PRIO_FLOOR").ok().as_deref());
+        if !on {
+            tracing::info!("kernel: thread priority floor elevation disabled (LARP_OPT_KERNEL_PRIO_FLOOR)");
+        }
+        on
+    });
+    *ON
+}
+
+fn clamp_thread_priority(priority: i32, floor_enabled: bool) -> i32 {
+    if floor_enabled && priority < THREAD_PRIORITY_BELOW_NORMAL {
+        THREAD_PRIORITY_BELOW_NORMAL
+    } else {
+        priority
+    }
+}
+
+/// Elevates title-requested thread priorities below `THREAD_PRIORITY_BELOW_NORMAL` (`-1`)
+/// up to `-1` when `LARP_OPT_KERNEL_PRIO_FLOOR` is enabled so game streaming workers do not
+/// starve, while preserving positive `THREAD_MODE_BACKGROUND_BEGIN/END`
+/// (`0x00010000`/`0x00020000`).
+pub(crate) fn apply_thread_priority_floor(priority: i32) -> i32 {
+    let clamped = clamp_thread_priority(priority, kernel_prio_floor_enabled());
+    if clamped != priority {
+        tracing::debug!(requested = priority, clamped, "kernel: clamped low thread priority");
+    }
+    clamped
+}
+
+/// Forwards title `SetThreadPriority` requests to [`super::placement::SetThreadPriority`],
+/// which applies both [`apply_thread_priority_floor`] (`LARP_OPT_KERNEL_PRIO_FLOOR`) and
+/// the title priority ceiling (`LARP_TITLE_PRIORITY_MAX`).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    super::placement::SetThreadPriority(thread, priority)
+}
+
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
@@ -723,7 +780,56 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_game_language, write_locale_wide};
+    use super::{
+        THREAD_PRIORITY_BELOW_NORMAL, clamp_thread_priority, parse_game_language,
+        parse_kernel_prio_floor, write_locale_wide,
+    };
+
+    #[test]
+    fn clamp_thread_priority_floors_idle_and_lowest_when_enabled() {
+        assert_eq!(clamp_thread_priority(-15, true), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(clamp_thread_priority(-2, true), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(clamp_thread_priority(-1, true), -1);
+        assert_eq!(clamp_thread_priority(0, true), 0);
+        assert_eq!(clamp_thread_priority(1, true), 1);
+        assert_eq!(clamp_thread_priority(2, true), 2);
+        assert_eq!(clamp_thread_priority(15, true), 15);
+        // THREAD_MODE_BACKGROUND_BEGIN / THREAD_MODE_BACKGROUND_END
+        assert_eq!(clamp_thread_priority(0x0001_0000, true), 0x0001_0000);
+        assert_eq!(clamp_thread_priority(0x0002_0000, true), 0x0002_0000);
+
+        // A/B off preserves raw priority
+        assert_eq!(clamp_thread_priority(-15, false), -15);
+        assert_eq!(clamp_thread_priority(-2, false), -2);
+        assert!(parse_kernel_prio_floor(None));
+        assert!(parse_kernel_prio_floor(Some("1")));
+        assert!(parse_kernel_prio_floor(Some("on")));
+        assert!(parse_kernel_prio_floor(Some("true")));
+        assert!(parse_kernel_prio_floor(Some("yes")));
+        assert!(!parse_kernel_prio_floor(Some("0")));
+        assert!(!parse_kernel_prio_floor(Some("off")));
+        assert!(!parse_kernel_prio_floor(Some("false")));
+        assert!(!parse_kernel_prio_floor(Some("no")));
+    }
+
+    #[test]
+    fn set_thread_priority_export_is_unique_across_hle_registry() {
+        let matches: Vec<&'static str> = crate::registry()
+            .iter()
+            .filter(|m| m.exports.iter().any(|e| e.name == "SetThreadPriority"))
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(matches, vec!["placement"]);
+
+        let expected = crate::modules::placement::SetThreadPriority as *const () as usize;
+        for dll in [
+            "kernel32.dll",
+            "kernelbase.dll",
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+        ] {
+            assert_eq!(crate::registry::lookup(dll, "SetThreadPriority"), Some(expected));
+        }
+    }
 
     #[test]
     fn game_language_override_accepts_bcp47_and_ignores_auto_or_invalid() {

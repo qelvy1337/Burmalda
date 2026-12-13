@@ -222,6 +222,7 @@ fn workers() -> &'static [Arc<DspWorkerQueue>] {
                 std::thread::Builder::new()
                     .name(format!("larp-dsp-{i}"))
                     .spawn(move || {
+                        crate::modules::placement::pin_background_worker(i);
                         crate::modules::placement::console_float_mode();
                         use windows_sys::Win32::System::Threading::{
                             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
