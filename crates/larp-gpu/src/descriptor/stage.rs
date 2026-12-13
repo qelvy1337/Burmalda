@@ -124,9 +124,11 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
-use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire,
+    Ordering::Relaxed, Ordering::Release, Ordering::SeqCst,
+};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1280,6 +1282,7 @@ pub(crate) struct Quick {
 /// `bytes_word`, `quick`, `take`, and `find`.
 pub(crate) enum DecodedCarried {
     None,
+    #[allow(dead_code)]
     Bytes(u64, u32),
     Entry(u32, u32),
     Slot(Carried),
@@ -1371,6 +1374,7 @@ pub(crate) fn quick_decoded(r: &Record, decoded: &DecodedCarried) -> Option<Quic
 /// answers for it or it carries the slot of a view of per-frame memory
 /// whose set still has it: one load each. (A bind whose list named the
 /// slot already names it so; the first use in a list asks [`take_decoded`].)
+#[cfg(feature = "diagnostics")]
 #[inline]
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
     let decoded = decode_carried(r);
@@ -1416,6 +1420,7 @@ fn entry_words(r: &Record, i: u32, generation: u32) -> [u32; 5] {
 
 /// The entry of [`PLACED_TABLE`] record `r` carries and its generation, if
 /// it carries one.
+#[allow(dead_code)]
 #[inline]
 fn carried_entry(r: &Record) -> Option<(u32, u32)> {
     let [i, generation, hi, position, check] = r.carried;
@@ -1448,6 +1453,7 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
 }
 
 /// The slot record `r` carries, if it carries one whose set has it still.
+#[allow(dead_code)]
 #[inline]
 fn carried(r: &Record) -> Option<Carried> {
     let [slot, lo, hi, position, check] = r.carried;
@@ -1624,6 +1630,7 @@ pub(crate) fn take_decoded(r: &Record, decoded: &DecodedCarried, live: &Live) ->
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count.
+#[allow(dead_code)]
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
     let decoded = decode_carried(r);
     take_decoded(r, &decoded, live)
@@ -2392,25 +2399,48 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
-/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
-/// the sets of threads that make views no more. Called before a submission
-/// starts, by the thread that submits.
-pub(crate) fn sweep() {
-    static SWEPT: AtomicU64 = AtomicU64::new(0);
-    let frame = crate::frame::current();
-    let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
-        return;
+fn parse_incr_sweep(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn opt_incr_sweep() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let enabled = parse_incr_sweep(std::env::var("LARP_OPT_INCR_SWEEP").ok().as_deref());
+        tracing::info!(enabled, "LARP_OPT_INCR_SWEEP: incremental descriptor stage sweep");
+        enabled
+    });
+    *ON
+}
+
+/// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` when
+/// `incremental` is true (or all allocated pages when false) starting at
+/// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
+/// entries into `retired` outside `e.kept` locks while synchronizing
+/// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
+fn sweep_table_incremental(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    let_go: N,
+    cursor: &AtomicUsize,
+    now: u64,
+    incremental: bool,
+    retired: &mut Vec<Ended>,
+) -> usize {
+    let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
+    if alloc_count == 0 {
+        return 0;
     }
-    let now = frame + 1;
-    let mut ended: Vec<Ended> = Vec::new();
-    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate() {
-            let Some(page) = page.get() else { continue };
-            if page.live.load(Acquire) == 0 {
-                continue;
-            }
+    let budget = if incremental { alloc_count.div_ceil(4) } else { alloc_count };
+    let start = cursor.load(Relaxed) % PAGES;
+    let mut swept = 0usize;
+    let mut next_cursor = start;
+    for offset in 0..PAGES {
+        let p = (start + offset) % PAGES;
+        next_cursor = (p + 1) % PAGES;
+        let Some(page) = table.0[p].get() else { continue };
+        if page.live.load(Acquire) != 0 {
             for (n, e) in page.entries.iter().enumerate() {
                 let used = e.used.load(Relaxed);
                 if used == 0 {
@@ -2432,22 +2462,50 @@ pub(crate) fn sweep() {
                 // Its key cleared, then its place: it answers no more, and
                 // ends.
                 e.view.store(std::ptr::null_mut(), Release);
-                let mut had_range = false;
                 if let Some(kept) = held.take() {
                     page.live.fetch_sub(1, AcqRel);
-                    had_range = kept.range.is_some();
                     count(let_go);
-                    ended.push(Ended::Kept(kept));
-                }
-                // Under the entry's lock: a making of it inserts its range so.
-                // Entries whose kept view had no range are not in `ranged`.
-                if had_range
-                    && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-                {
-                    ranged.remove((p * PAGE + n) as u32);
+                    // Under the entry's lock: a making of it inserts its range so.
+                    // Entries whose kept view had no range are not in `ranged`.
+                    if kept.range.is_some()
+                        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                    {
+                        ranged.remove((p * PAGE + n) as u32);
+                    }
+                    retired.push(Ended::Kept(kept));
                 }
             }
         }
+        swept += 1;
+        if swept >= budget {
+            break;
+        }
+    }
+    cursor.store(next_cursor, Relaxed);
+    swept
+}
+
+/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
+/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
+/// the sets of threads that make views no more. Called before a submission
+/// starts, by the thread that submits.
+pub(crate) fn sweep() {
+    static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    let frame = crate::frame::current();
+    let last = SWEPT.load(Relaxed);
+    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let now = frame + 1;
+    let incremental = opt_incr_sweep();
+    let mut ended: Vec<Ended> = Vec::new();
+    for (table, ranged, let_go, cursor) in [
+        (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
+        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
+    ] {
+        sweep_table_incremental(table, ranged, let_go, cursor, now, incremental, &mut ended);
     }
     for shared in &SHARED {
         // (Retired and let go after the locks.)
@@ -3113,5 +3171,137 @@ mod tests {
 
         r.carried[2] = 1;
         assert!(matches!(decode_carried(&r), DecodedCarried::None));
+    }
+
+    fn fake_kept_for_sweep(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+        let view = View::Constant(0, 256);
+        let is_texture = super::super::host::is_texture_view(&view);
+        Arc::new(Kept {
+            staged: Staged {
+                slot: 0,
+                index: 0,
+                resource: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            view,
+            is_texture,
+            key,
+            range,
+            stamp: 0,
+            met: AtomicBool::new(false),
+            resolved: None,
+            texture: None,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    fn put_sweep_entry(
+        table: &Table,
+        ranged: &Mutex<Option<Ranged<u32, u32>>>,
+        idx: u32,
+        used: u64,
+        key_val: u64,
+        range: Option<(u64, u64)>,
+    ) {
+        let (page, e) = table.entry_with_page(idx).expect("valid page index");
+        e.used.store(used, Relaxed);
+        e.key.store(key_val, Release);
+        if let Some((a, b)) = range {
+            ranged
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Ranged::default)
+                .insert(idx, 1, a, b);
+        }
+        *e.kept.lock().unwrap() = Some(fake_kept_for_sweep(key_val, range));
+        page.live.fetch_add(1, AcqRel);
+    }
+
+    #[test]
+    fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(0);
+
+        let mut retired = Vec::new();
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, true, &mut retired), 0);
+        assert!(retired.is_empty());
+
+        let pages = [0, 3, 7, 15, 31, 64, 512, PAGES - 1];
+        for &p in &pages {
+            let idx = (p * PAGE) as u32;
+            put_sweep_entry(
+                &table,
+                &ranged,
+                idx,
+                10,
+                1,
+                Some((0x1000 + p as u64 * 0x100, 0x1080 + p as u64 * 0x100)),
+            );
+        }
+
+        let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
+        for (step, expected) in expected_batches.iter().enumerate() {
+            retired.clear();
+            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, true, &mut retired);
+            assert_eq!(swept, 2, "step {step} swept wrong page count");
+            assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
+            for &p in expected {
+                let idx = (p * PAGE) as u32;
+                let (page, entry) = table.made_with_page(idx).unwrap();
+                assert!(entry.kept.lock().unwrap().is_none(), "page {p} not swept");
+                assert_eq!(page.live.load(Acquire), 0);
+            }
+        }
+        assert_eq!(cursor.load(Relaxed), 0);
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+
+        put_sweep_entry(&table, &ranged, 0, 10, 2, None);
+        put_sweep_entry(&table, &ranged, (3 * PAGE) as u32, 10, 2, None);
+        retired.clear();
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, true, &mut retired), 2);
+        assert_eq!(retired.len(), 2);
+        assert_eq!(cursor.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn sweep_full_and_parse_incr_sweep_flags() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(0);
+        for p in [0, 3, 7, 15, 31] {
+            put_sweep_entry(&table, &ranged, (p * PAGE) as u32, 10, 1, None);
+        }
+        let mut retired = Vec::new();
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, false, &mut retired), 5);
+        assert_eq!(retired.len(), 5);
+
+        assert!(super::parse_incr_sweep(None));
+        assert!(super::parse_incr_sweep(Some("")));
+        assert!(super::parse_incr_sweep(Some("1")));
+        assert!(super::parse_incr_sweep(Some("on")));
+        for off in ["0", " 0 ", "off", " OFF ", "false", "no"] {
+            assert!(!super::parse_incr_sweep(Some(off)), "expected off for {off:?}");
+        }
+    }
+
+    #[test]
+    fn sweep_skips_ranged_lock_when_range_none() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(0);
+
+        for i in 0..20u32 {
+            put_sweep_entry(&table, &ranged, i, 10, 1, None);
+        }
+
+        // Hold `ranged` across `sweep_table_incremental`: proves `range.is_none()` entries
+        // do NOT attempt to acquire `ranged.lock()`.
+        let _ranged_guard = ranged.lock().unwrap();
+        let mut retired = Vec::new();
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, true, &mut retired), 1);
+        drop(_ranged_guard);
+        assert_eq!(retired.len(), 20);
     }
 }

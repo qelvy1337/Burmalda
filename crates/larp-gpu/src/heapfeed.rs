@@ -585,9 +585,126 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first: usize, start: u6
 /// submission takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
+const RAM_CHUNK_BYTES: usize = 2 << 20;
+const RAM_POOL_CAP: usize = 16;
+
+static RAM_POOL: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+
+/// Cached system-RAM staging allocator for ReBAR direct mode (`DIRECT`).
+/// Existing chunk pointers remain stable across subsequent cuts.
+#[derive(Default)]
+struct RamStaging {
+    chunks: Vec<Box<[u8]>>,
+    used: usize,
+}
+
+impl RamStaging {
+    /// Returns `(dst_ptr, chunk_base, offset_in_chunk)`.
+    fn cut(&mut self, len: usize) -> (*mut u8, usize, u64) {
+        let len = len.max(1);
+        let need_new = self
+            .chunks
+            .last()
+            .is_none_or(|chunk| self.used.saturating_add(len) > chunk.len());
+        if need_new {
+            let chunk = if len <= RAM_CHUNK_BYTES {
+                RAM_POOL
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+                    .unwrap_or_else(|| vec![0u8; RAM_CHUNK_BYTES].into_boxed_slice())
+            } else {
+                vec![0u8; len].into_boxed_slice()
+            };
+            self.chunks.push(chunk);
+            self.used = 0;
+        }
+        let off = self.used;
+        self.used += len;
+        let chunk = self.chunks.last_mut().expect("chunk pushed above");
+        let base = chunk.as_ptr() as usize;
+        // SAFETY: `off + len <= chunk.len()`.
+        let ptr = unsafe { chunk.as_mut_ptr().add(off) };
+        (ptr, base, off as u64)
+    }
+
+    fn take_chunks(&mut self) -> Vec<Box<[u8]>> {
+        self.used = 0;
+        std::mem::take(&mut self.chunks)
+    }
+}
+
+fn recycle_ram_chunks(chunks: Vec<Box<[u8]>>) {
+    if chunks.is_empty() {
+        return;
+    }
+    let mut pool = RAM_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for chunk in chunks {
+        if chunk.len() == RAM_CHUNK_BYTES && pool.len() < RAM_POOL_CAP {
+            pool.push(chunk);
+        }
+    }
+}
+
+/// Queued CPU-RAM write destined for the ReBAR-mapped `GPU_UPLOAD` fed heap.
+struct DirectQueued {
+    seq: u64,
+    chunk_base: usize,
+    offset: u64,
+    at: u64,
+    len: u64,
+}
+
+static DIRECT: AtomicBool = AtomicBool::new(false);
+static DIRECT_STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// For `LARP_CARD_TIMES=1`: logs direct ReBAR `heapfeed` throughput and phase timings.
+fn direct_report(frames: f64) {
+    if !crate::cardzones::times() || frames <= 0.0 {
+        return;
+    }
+    let sends = DIRECT_STATS[0].swap(0, Ordering::Relaxed);
+    let lock_us = DIRECT_STATS[1].swap(0, Ordering::Relaxed);
+    let writers_us = DIRECT_STATS[2].swap(0, Ordering::Relaxed);
+    let lie_us = DIRECT_STATS[3].swap(0, Ordering::Relaxed);
+    let plan_us = DIRECT_STATS[4].swap(0, Ordering::Relaxed);
+    let write_us = DIRECT_STATS[5].swap(0, Ordering::Relaxed);
+    let sfence_us = DIRECT_STATS[6].swap(0, Ordering::Relaxed);
+    let max_send_us = DIRECT_STATS[7].swap(0, Ordering::Relaxed);
+    let in_entries = DIRECT_STATS[8].swap(0, Ordering::Relaxed);
+    let out_bursts = DIRECT_STATS[9].swap(0, Ordering::Relaxed);
+    let merged_entries = DIRECT_STATS[10].swap(0, Ordering::Relaxed);
+    let total_bytes = DIRECT_STATS[11].swap(0, Ordering::Relaxed);
+    if sends == 0 {
+        return;
+    }
+    let ms = |us: u64| us as f64 / 1e3 / frames;
+    let total_us = lock_us + writers_us + lie_us + plan_us + write_us + sfence_us;
+    tracing::info!(
+        "direct ReBAR feed (LARP_CARD_TIMES), per frame: {:.1} sends ({:.2} MB, {:.0} entries -> {:.0} WC bursts, \
+         {:.0} merged): total {:.2} ms (lock {:.2}, writers_wait {:.2}, lie_diag {:.2}, plan {:.2}, write_wc {:.2}, \
+         sfence {:.2}; max_send {:.2} ms)",
+        sends as f64 / frames,
+        total_bytes as f64 / 1e6 / frames,
+        in_entries as f64 / frames,
+        out_bursts as f64 / frames,
+        merged_entries as f64 / frames,
+        ms(total_us),
+        ms(lock_us),
+        ms(writers_us),
+        ms(lie_us),
+        ms(plan_us),
+        ms(write_us),
+        ms(sfence_us),
+        max_send_us as f64 / 1e3,
+    );
+}
+
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    direct_queued: Vec<DirectQueued>,
+    ram_staging: RamStaging,
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
     pending_max_end: u64,
@@ -614,6 +731,8 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    direct_queued: Vec::new(),
+    ram_staging: RamStaging { chunks: Vec::new(), used: 0 },
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
     pending_max_end: 0,
@@ -802,39 +921,49 @@ impl Feed {
             MAX_BRIDGED_GAP_BYTES,
             &mut blocks,
         );
+        let direct = DIRECT.load(Ordering::Acquire);
         for block in &blocks {
             let block_len = (block.end - block.start) as usize;
-            let piece = match self.staging.cut_from(block_len as u64, made) {
-                Ok(p) => p,
-                Err(want) => {
-                    // Keep remaining un-flushed writes in `pending_small` so
-                    // retrying after `want.make()` emits them in exact order.
-                    retain_unflushed_writes(&mut writes, block.first, block.start);
-                    compact_pending_writes(&mut writes, &mut self.scratch);
-                    self.pending_small = writes;
-                    self.recompute_pending_bounds();
-                    blocks.clear();
-                    self.coalesced_blocks = blocks;
-                    return Err(want);
-                }
+            let mut d3d_piece = None;
+            let data = if direct {
+                let (ptr, chunk_base, offset) = self.ram_staging.cut(block_len);
+                self.push_direct_queued(chunk_base, offset, block.start, block_len as u64);
+                ptr
+            } else {
+                let piece = match self.staging.cut_from(block_len as u64, made) {
+                    Ok(p) => p,
+                    Err(want) => {
+                        // Keep remaining un-flushed writes in `pending_small` so
+                        // retrying after `want.make()` emits them in exact order.
+                        retain_unflushed_writes(&mut writes, block.first, block.start);
+                        compact_pending_writes(&mut writes, &mut self.scratch);
+                        self.pending_small = writes;
+                        self.recompute_pending_bounds();
+                        blocks.clear();
+                        self.coalesced_blocks = blocks;
+                        return Err(want);
+                    }
+                };
+                let data = piece.data;
+                d3d_piece = Some(piece);
+                data
             };
-            let data = piece.data;
             let group = &mut writes[block.first..block.first + block.count];
             if !block.has_overlap {
                 // Non-overlapping writes are already sorted by `w.at`: stream
-                // strictly sequentially into write-combined upload memory.
+                // strictly sequentially into upload/RAM staging memory.
                 let mut cursor = block.start;
                 for w in group.iter() {
                     if w.at > cursor {
                         let gap_len = (w.at - cursor) as usize;
                         let dst_off = (cursor - block.start) as usize;
-                        // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                        // SAFETY: `data` is mapped upload/RAM memory of `block_len` bytes,
                         // written sequentially left-to-right.
                         take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
                     }
                     let dst_off = (w.at - block.start) as usize;
                     let len = w.len as usize;
-                    // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                    // SAFETY: `data` is mapped upload/RAM memory of `block_len` bytes,
                     // written sequentially left-to-right.
                     unsafe {
                         std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
@@ -845,13 +974,15 @@ impl Feed {
                 assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
                     take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
                 });
-                // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                // SAFETY: `data` is mapped upload/RAM memory of `block_len` bytes,
                 // written sequentially in one burst.
                 unsafe {
                     std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
                 }
             }
-            self.push_queued(piece, block.start, block_len as u64);
+            if let Some(piece) = d3d_piece {
+                self.push_queued(piece, block.start, block_len as u64);
+            }
         }
         writes.clear();
         if writes.capacity() > 65536 {
@@ -900,6 +1031,30 @@ impl Feed {
         }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
+        if was_empty {
+            QUEUED.store(true, Ordering::Release);
+        }
+    }
+
+    fn push_direct_queued(&mut self, chunk_base: usize, offset: u64, at: u64, len: u64) {
+        let seq = next_seq();
+        let merged = merge_if_next(&mut self.direct_queued, seq, |q| q.seq, |prev| {
+            if prev.chunk_base == chunk_base
+                && prev.offset.checked_add(prev.len) == Some(offset)
+                && prev.at.checked_add(prev.len) == Some(at)
+                && let Some(merged_len) = prev.len.checked_add(len)
+            {
+                prev.len = merged_len;
+                true
+            } else {
+                false
+            }
+        });
+        if merged {
+            return;
+        }
+        let was_empty = self.direct_queued.is_empty();
+        self.direct_queued.push(DirectQueued { seq, chunk_base, offset, at, len });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -958,6 +1113,12 @@ impl Feed {
         }
         let at = rel_from;
         let len = byte_len as u64;
+        if DIRECT.load(Ordering::Acquire) {
+            let (data, chunk_base, offset) = self.ram_staging.cut(byte_len);
+            take(from, data, byte_len);
+            self.push_direct_queued(chunk_base, offset, at, len);
+            return Ok(());
+        }
         let extend = self.queued.last_mut().and_then(|last| {
             let offset = staged_offset(last.at, last.len, last.room, at, len)?;
             last.len = last.len.max(offset + len);
@@ -1016,7 +1177,9 @@ const SHARDS_MADE: usize = 8;
 
 struct Shard {
     staging: Staging,
+    ram_staging: RamStaging,
     queued: Vec<Queued>,
+    direct_queued: Vec<DirectQueued>,
     /// Small announcements (`<= SMALL_MAX`) snapshotted into cached RAM under
     /// this shard's uncontended lock, then coalesced across all shards at
     /// `send()` time into a handful of large sequential `CopyBufferRegion`s.
@@ -1283,7 +1446,9 @@ fn shards() -> &'static [Mutex<Shard>] {
             .map(|_| {
                 Mutex::new(Shard {
                     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+                    ram_staging: RamStaging::default(),
                     queued: Vec::new(),
+                    direct_queued: Vec::new(),
                     pending_small: Vec::new(),
                     scratch: Vec::new(),
                     pending_min_at: u64::MAX,
@@ -1375,6 +1540,53 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
     }
     let (index, shard) = my_shard(shards);
     let writing = &SHARD_WRITING[index].0;
+    if DIRECT.load(Ordering::Acquire) {
+        let mut pending: [Option<Pending>; 4] = [const { None }; 4];
+        let mut i = 0;
+        while i < pieces.len() {
+            let mut n = 0;
+            {
+                let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let generation = GENERATION.load(Ordering::Relaxed) & 1;
+                while i < pieces.len() && n < pending.len() {
+                    let (a, b) = pieces[i];
+                    let (data, chunk_base, offset) = s.ram_staging.cut(b - a);
+                    writing[generation].fetch_add(1, Ordering::AcqRel);
+                    let (at, len) = ((a - start) as u64, (b - a) as u64);
+                    let seq = next_seq();
+                    let merged = merge_if_next(&mut s.direct_queued, seq, |q| q.seq, |prev| {
+                        if prev.chunk_base == chunk_base
+                            && prev.offset.checked_add(prev.len) == Some(offset)
+                            && prev.at.checked_add(prev.len) == Some(at)
+                            && let Some(merged_len) = prev.len.checked_add(len)
+                        {
+                            prev.len = merged_len;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !merged {
+                        s.direct_queued.push(DirectQueued { seq, chunk_base, offset, at, len });
+                    }
+                    pending[n] = Some(Pending { src: a, dst: data, len: b - a, writer: &writing[generation] });
+                    n += 1;
+                    i += 1;
+                    s.counts[2 * event as usize] += 1;
+                    s.counts[2 * event as usize + 1] += len;
+                }
+                if !QUEUED.load(Ordering::Relaxed) {
+                    QUEUED.store(true, Ordering::Release);
+                }
+            }
+            for p in pending.iter_mut().take(n) {
+                if let Some(p) = p.take() {
+                    p.take();
+                }
+            }
+        }
+        return true;
+    }
     let coalesce = coalesce_on();
     let mut made: Option<Made> = None;
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
@@ -1469,6 +1681,24 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
         }
     }
     true
+}
+
+fn take_direct_all(feed_queued: &mut Vec<DirectQueued>, chunks: &mut Vec<Box<[u8]>>) -> usize {
+    let shards = shards();
+    let mut held: Vec<std::sync::MutexGuard<'static, Shard>> =
+        shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
+    let generation = next_generation();
+    let mut queues = Vec::with_capacity(held.len());
+    for s in held.iter_mut() {
+        let q = std::mem::take(&mut s.direct_queued);
+        if !s.ram_staging.chunks.is_empty() {
+            chunks.extend(s.ram_staging.take_chunks());
+        }
+        queues.push(q);
+    }
+    drop(held);
+    merge_in_seq(feed_queued, queues, |q| q.seq);
+    generation
 }
 
 /// Every shard's large-write queue and small-write scratch, taken for submission
@@ -1627,6 +1857,54 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let diag_check_on = {
+        #[cfg(feature = "diagnostics")]
+        {
+            check_on()
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            false
+        }
+    };
+    let direct_allowed = crate::host::rebar_direct();
+    if !diag_check_on && direct_allowed && shadow.direct_data().is_some() {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            drop(feed);
+            return false;
+        }
+        // Stage the initial fill into cached system RAM so game title threads
+        // never write to write-combined `GPU_UPLOAD` memory or issue `_mm_sfence`;
+        // `send_direct()` streams these entries into `GPU_UPLOAD` on the
+        // submit/flush thread before the first GPU submission reads the heap.
+        let mut off = 0usize;
+        let total = end - start;
+        while off < total {
+            let n = (total - off).min(RAM_CHUNK_BYTES);
+            let (data, chunk_base, offset) = feed.ram_staging.cut(n);
+            take(start + off, data, n);
+            feed.push_direct_queued(chunk_base, offset, off as u64, n as u64);
+            off += n;
+        }
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let _ = FED.set(shadow.clone());
+        DIRECT.store(true, Ordering::Release);
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: one GPU_UPLOAD buffer in the card's memory (ReBAR direct), \
+             staged in RAM and streamed on the flush thread with no copy queue"
+        );
+        return true;
+    }
+    if !diag_check_on && !direct_allowed && shadow.direct_data().is_some() {
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: ReBAR direct disabled by LARP_DIRECT_HEAP / LARP_REBAR_DIRECT = 0; \
+             using copy queue"
+        );
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -2898,6 +3176,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    direct_report(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -2915,27 +3194,27 @@ const LIE_CLOSE: u64 = 4096;
 /// what fewer and larger copies could be: copies that touch are one copy
 /// if their upload pieces touch as well; copies with a gap between are one
 /// only by a copy that writes the gap too.
-fn lie(queued: &[Queued]) {
-    let mut order: Vec<&Queued> = queued.iter().collect();
-    order.sort_unstable_by_key(|q| q.at);
+fn lie_sorted<T>(order: &mut [&T], at_len: impl Fn(&T) -> (u64, u64), touching: impl Fn(&T, &T) -> bool) {
+    order.sort_unstable_by_key(|q| at_len(q).0);
     let mut counts = [0u64; 10];
     (counts[0], counts[1]) = (1, order.len() as u64);
-    // The copy before that reaches furthest.
-    let mut reach: Option<&Queued> = None;
-    for q in order {
+    let mut reach: Option<&T> = None;
+    for &q in order.iter() {
+        let (q_at, q_len) = at_len(q);
         if let Some(r) = reach {
-            let end = r.at + r.len;
-            match q.at.checked_sub(end) {
+            let (r_at, r_len) = at_len(r);
+            let end = r_at + r_len;
+            match q_at.checked_sub(end) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(touching(r, q));
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
                 Some(_) => counts[9] += 1,
             }
-            if q.at + q.len <= end {
+            if q_at + q_len <= end {
                 continue;
             }
         }
@@ -2944,6 +3223,24 @@ fn lie(queued: &[Queued]) {
     for (sum, n) in LIE.iter().zip(counts) {
         sum.fetch_add(n, Ordering::Relaxed);
     }
+}
+
+fn lie(queued: &[Queued]) {
+    let mut order: Vec<&Queued> = queued.iter().collect();
+    lie_sorted(
+        &mut order,
+        |q| (q.at, q.len),
+        |r, q| q.buffer == r.buffer && q.offset == r.offset + r.len,
+    );
+}
+
+fn lie_direct(queued: &[DirectQueued]) {
+    let mut order: Vec<&DirectQueued> = queued.iter().collect();
+    lie_sorted(
+        &mut order,
+        |q| (q.at, q.len),
+        |r, q| q.chunk_base == r.chunk_base && q.offset == r.offset + r.len,
+    );
 }
 
 /// Behind [`line`], where sends were counted ([`lie`]).
@@ -2988,10 +3285,177 @@ fn take_queued_pieces<T>(
     }
 }
 
+/// Applies `entries` (chronologically ordered) to `dst_base` using `copy_stream::prepare`
+/// so surviving ranges are written strictly sequentially, last-writer-wins.
+/// Destination-contiguous spans across different chunks/shards are merged into a
+/// thread-local staging buffer (up to 256 KiB per burst) so ReBAR writes hit
+/// `write_wc` in large linear bursts instead of thousands of small WC fragments.
+#[cfg(test)]
+fn apply_direct_plan(entries: &[DirectQueued], dst_base: *mut u8) -> (u64, u64) {
+    apply_direct_plan_timed(entries, dst_base, false).0
+}
+
+fn apply_direct_plan_timed(entries: &[DirectQueued], dst_base: *mut u8, timed: bool) -> ((u64, u64), u64, u64) {
+    const COALESCE_MAX: usize = 256 << 10;
+    const LARGE_DIRECT: usize = 4096;
+
+    if entries.is_empty() {
+        return ((0, 0), 0, 0);
+    }
+    let upload = |index: usize| crate::host::DirectCopyUpload {
+        from: entries[index].chunk_base,
+        at: entries[index].at,
+        offset: entries[index].offset,
+        len: entries[index].len,
+        class: CopyClass::Heap as usize,
+    };
+    let plan_at = timed.then(std::time::Instant::now);
+    let plan = crate::host::DirectCopyPlan::prepare(entries.len(), upload);
+    let plan_us = plan_at.map_or(0, |t| t.elapsed().as_micros() as u64);
+    if plan.is_empty() {
+        return ((0, 0), plan_us, 0);
+    }
+    thread_local! {
+        static COALESCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let write_at = timed.then(std::time::Instant::now);
+    let result = COALESCE.with(|cell| {
+        let mut coalesce = cell.borrow_mut();
+        coalesce.clear();
+        let mut sent_copies = 0u64;
+        let mut sent_bytes = 0u64;
+        let mut run_at = 0u64;
+        let mut single: Option<(*const u8, usize)> = None;
+
+        let flush = |run_at: u64,
+                     single: &mut Option<(*const u8, usize)>,
+                     coalesce: &mut Vec<u8>,
+                     sent_copies: &mut u64,
+                     sent_bytes: &mut u64| {
+            if let Some((src, n)) = single.take() {
+                if n != 0 {
+                    // SAFETY: `src` is valid inside `chunk_base` and `dst_base + run_at` maps `GPU_UPLOAD`.
+                    unsafe { crate::host::write_wc(src, dst_base.add(run_at as usize), n) };
+                    *sent_copies += 1;
+                    *sent_bytes += n as u64;
+                }
+            } else if !coalesce.is_empty() {
+                let n = coalesce.len();
+                // SAFETY: `coalesce` holds a contiguous destination slice starting at `run_at`.
+                unsafe { crate::host::write_wc(coalesce.as_ptr(), dst_base.add(run_at as usize), n) };
+                *sent_copies += 1;
+                *sent_bytes += n as u64;
+                coalesce.clear();
+            }
+        };
+
+        plan.emit(upload, |index, at, offset, len| {
+            if len == 0 {
+                return;
+            }
+            let len_usize = len as usize;
+            // SAFETY: `offset + len` lies inside the chunk at `chunk_base`.
+            let src = unsafe { (entries[index].chunk_base as *const u8).add(offset as usize) };
+            let cur_len = single.map_or_else(|| coalesce.len(), |(_, n)| n);
+            let cur_end = run_at.checked_add(cur_len as u64);
+            if cur_len != 0 && cur_end == Some(at) && cur_len.saturating_add(len_usize) <= COALESCE_MAX {
+                if let Some((prev_src, prev_n)) = single.take() {
+                    coalesce.reserve(prev_n + len_usize);
+                    // SAFETY: `prev_src` is valid for `prev_n` bytes.
+                    coalesce.extend_from_slice(unsafe { std::slice::from_raw_parts(prev_src, prev_n) });
+                }
+                // SAFETY: `src` is valid for `len_usize` bytes.
+                coalesce.extend_from_slice(unsafe { std::slice::from_raw_parts(src, len_usize) });
+                return;
+            }
+            flush(run_at, &mut single, &mut coalesce, &mut sent_copies, &mut sent_bytes);
+            if len_usize >= LARGE_DIRECT {
+                // SAFETY: large standalone span streams directly to WC with zero staging copy.
+                unsafe { crate::host::write_wc(src, dst_base.add(at as usize), len_usize) };
+                sent_copies += 1;
+                sent_bytes += len;
+            } else {
+                run_at = at;
+                single = Some((src, len_usize));
+            }
+        });
+        flush(run_at, &mut single, &mut coalesce, &mut sent_copies, &mut sent_bytes);
+        (sent_copies, sent_bytes)
+    });
+    let write_us = write_at.map_or(0, |t| t.elapsed().as_micros() as u64);
+    (result, plan_us, write_us)
+}
+
+fn send_direct() {
+    thread_local! {
+        static SPARE: std::cell::RefCell<Vec<DirectQueued>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let timed = crate::cardzones::times();
+    let mut queued = SPARE.take();
+    let held = std::time::Instant::now();
+    let mut guard = feed();
+    let _ = guard.flush_pending(&mut None);
+    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
+    std::mem::swap(&mut queued, &mut guard.direct_queued);
+    let mut chunks = guard.ram_staging.take_chunks();
+    let generation = take_direct_all(&mut queued, &mut chunks);
+    let dst_base = (!queued.is_empty()).then(|| {
+        guard
+            .heap
+            .as_ref()
+            .expect("queued copies have a fed heap")
+            .shadow
+            .direct_data()
+    }).flatten();
+    drop(guard);
+    let lock_us = held.elapsed().as_micros() as u64;
+    count(HELD_US, lock_us);
+    let t_writers = timed.then(std::time::Instant::now);
+    writers_done(generation);
+    let writers_us = t_writers.map_or(0, |t| t.elapsed().as_micros() as u64);
+    if let Some(dst_base) = dst_base {
+        let t_lie = timed.then(std::time::Instant::now);
+        if timed {
+            lie_direct(&queued);
+        }
+        let lie_us = t_lie.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let in_entries = queued.len() as u64;
+        let ((sent_copies, sent_bytes), plan_us, write_us) = apply_direct_plan_timed(&queued, dst_base, timed);
+        let t_sfence = timed.then(std::time::Instant::now);
+        if sent_copies != 0 {
+            crate::host::wc_sfence();
+            crate::host::count_direct_copy(CopyClass::Heap, sent_copies, sent_bytes);
+        }
+        let sfence_us = t_sfence.map_or(0, |t| t.elapsed().as_micros() as u64);
+        if timed {
+            let total_us = held.elapsed().as_micros() as u64;
+            DIRECT_STATS[0].fetch_add(1, Ordering::Relaxed);
+            DIRECT_STATS[1].fetch_add(lock_us, Ordering::Relaxed);
+            DIRECT_STATS[2].fetch_add(writers_us, Ordering::Relaxed);
+            DIRECT_STATS[3].fetch_add(lie_us, Ordering::Relaxed);
+            DIRECT_STATS[4].fetch_add(plan_us, Ordering::Relaxed);
+            DIRECT_STATS[5].fetch_add(write_us, Ordering::Relaxed);
+            DIRECT_STATS[6].fetch_add(sfence_us, Ordering::Relaxed);
+            DIRECT_STATS[7].fetch_max(total_us, Ordering::Relaxed);
+            DIRECT_STATS[8].fetch_add(in_entries, Ordering::Relaxed);
+            DIRECT_STATS[9].fetch_add(sent_copies, Ordering::Relaxed);
+            DIRECT_STATS[10].fetch_add(in_entries.saturating_sub(sent_copies), Ordering::Relaxed);
+            DIRECT_STATS[11].fetch_add(sent_bytes, Ordering::Relaxed);
+        }
+    }
+    queued.clear();
+    SPARE.set(queued);
+    recycle_ram_chunks(chunks);
+}
+
 /// Sends the queued heap bytes ahead of submission `number`. Staging cuts
 /// remain alive until that submission finishes on its own queue.
 pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     if !QUEUED.load(Ordering::Acquire) {
+        return;
+    }
+    if DIRECT.load(Ordering::Acquire) {
+        send_direct();
         return;
     }
     thread_local! {
@@ -4202,5 +4666,91 @@ mod tests {
             actual[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn ram_staging_keeps_earlier_chunk_pointers_stable_across_cuts() {
+        let mut staging = RamStaging::default();
+        let (p0, b0, off0) = staging.cut(64);
+        assert_eq!(off0, 0);
+        // SAFETY: `p0` is valid for 64 bytes inside chunk 0.
+        unsafe { std::slice::from_raw_parts_mut(p0, 64) }.fill(0xAA);
+
+        // Force allocation of a second chunk (> 2 MiB) and verify chunk 0's bytes remained intact.
+        let (p1, b1, off1) = staging.cut(RAM_CHUNK_BYTES);
+        assert_eq!(off1, 0);
+        assert_ne!(b0, b1);
+        // SAFETY: `p1` is valid for `RAM_CHUNK_BYTES` bytes inside chunk 1.
+        unsafe { std::slice::from_raw_parts_mut(p1, 64) }.fill(0x55);
+        // SAFETY: `p0` must not have relocated or been overwritten when chunk 1 was pushed.
+        let s0 = unsafe { std::slice::from_raw_parts(p0, 64) };
+        assert!(s0.iter().all(|&b| b == 0xAA));
+
+        let chunks = staging.take_chunks();
+        assert_eq!(chunks.len(), 2);
+        recycle_ram_chunks(chunks);
+    }
+
+    #[test]
+    fn apply_direct_plan_coalesces_adjacent_and_resolves_overlaps_last_writer_wins() {
+        let mut staging = RamStaging::default();
+        let write = |staging: &mut RamStaging, data: &[u8], seq: u64, at: u64| -> DirectQueued {
+            let (ptr, chunk_base, offset) = staging.cut(data.len());
+            // SAFETY: `ptr` holds `data.len()` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+            DirectQueued { seq, chunk_base, offset, at, len: data.len() as u64 }
+        };
+
+        // Mix out-of-order destinations, overlapping writes, and contiguous writes.
+        let entries = vec![
+            write(&mut staging, b"AAAA", 1, 8),
+            write(&mut staging, b"BBBBBBBB", 2, 0),
+            write(&mut staging, b"CC", 3, 2),
+            write(&mut staging, b"DDDD", 4, 10),
+        ];
+
+        let mut dst = [0xFFu8; 16];
+        let (copies, bytes) = apply_direct_plan(&entries, dst.as_mut_ptr());
+        assert!(copies > 0);
+        assert_eq!(bytes, 14);
+        assert_eq!(&dst[..14], b"BBCCBBBBAADDDD");
+        assert_eq!(&dst[14..], &[0xFF, 0xFF]);
+
+        recycle_ram_chunks(staging.take_chunks());
+    }
+
+    #[test]
+    fn apply_direct_plan_merges_cross_chunk_contiguous_writes() {
+        let mut s0 = RamStaging::default();
+        let mut s1 = RamStaging::default();
+        let make_entry = |staging: &mut RamStaging, data: &[u8], seq: u64, at: u64| -> DirectQueued {
+            let (ptr, chunk_base, offset) = staging.cut(data.len());
+            // SAFETY: `ptr` holds `data.len()` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+            DirectQueued { seq, chunk_base, offset, at, len: data.len() as u64 }
+        };
+
+        // Destination-contiguous runs across separate staging chunks (`chunk_base` differs)
+        // plus an out-of-order overlap at [4..8) and a large standalone span.
+        let large = vec![0x7Au8; 5000];
+        let entries = vec![
+            make_entry(&mut s1, b"5678", 1, 4),
+            make_entry(&mut s0, b"1234", 2, 0),
+            make_entry(&mut s1, b"ZZZZ", 3, 8),
+            make_entry(&mut s0, b"XY", 4, 6),
+            make_entry(&mut s1, &large, 5, 32),
+        ];
+
+        let mut dst = vec![0xFFu8; 5050];
+        let (copies, bytes) = apply_direct_plan(&entries, dst.as_mut_ptr());
+        // [0..12) coalesced across s0/s1 into 1 WC burst; [32..5032) direct 1 WC burst => 2 bursts total.
+        assert_eq!(copies, 2);
+        assert_eq!(bytes, 12 + 5000);
+        assert_eq!(&dst[0..12], b"123456XYZZZZ");
+        assert!(dst[12..32].iter().all(|&b| b == 0xFF));
+        assert_eq!(&dst[32..5032], &large[..]);
+
+        recycle_ram_chunks(s0.take_chunks());
+        recycle_ram_chunks(s1.take_chunks());
     }
 }

@@ -280,6 +280,42 @@ fn slot_offset(slot: usize, step: usize) -> usize {
     slot * VIEWS as usize * step
 }
 
+fn ring_slot_handles(
+    cpu_start: usize,
+    gpu_start: u64,
+    step: usize,
+    slot: usize,
+) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE) {
+    let offset = slot_offset(slot, step);
+    (
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start + offset },
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_start + offset as u64 },
+    )
+}
+
+#[derive(Clone)]
+struct ViewHeap {
+    heap: ID3D12DescriptorHeap,
+    cpu_start: usize,
+    gpu_start: u64,
+    step: usize,
+}
+
+impl ViewHeap {
+    fn new(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<ViewHeap> {
+        let heap = view_heap(device, descriptors)?;
+        // SAFETY: live shader-visible descriptor heap created above on `device`.
+        let (cpu_start, gpu_start, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        Ok(ViewHeap { heap, cpu_start, gpu_start, step })
+    }
+}
+
 /// A slot of `ring`: its heap, its index and its token. With every slot
 /// held the ring grows to twice its slots in a new heap made by `make`
 /// (the lists holding the old heap's slots keep that heap alive); `None`
@@ -301,7 +337,7 @@ fn ring_slot<H: Clone, E>(
     Ok(r.take().map(|(slot, token)| (r.heap.clone(), slot, token)))
 }
 
-struct HeldRing(Option<Ring<ID3D12DescriptorHeap>>);
+struct HeldRing(Option<Ring<ViewHeap>>);
 // SAFETY: a D3D12 descriptor heap is free-threaded; reached under `RING`'s lock.
 unsafe impl Send for HeldRing {}
 static RING: Mutex<HeldRing> = Mutex::new(HeldRing(None));
@@ -320,12 +356,12 @@ fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<I
 
 /// The heap and slot this conversion writes its views to: a slot of the
 /// ring, held by `list` until it has run.
-fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize)> {
+fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ViewHeap, usize)> {
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
     let mut grown = None;
     let taken = ring_slot(&mut ring.0, |slots| {
         grown = Some(slots);
-        view_heap(device, ring_descriptors(slots))
+        ViewHeap::new(device, ring_descriptors(slots))
     })?;
     if let Some(slots) = grown {
         tracing::info!(slots, "Ray Reconstruction: a ring of {} guide views made", ring_descriptors(slots));
@@ -338,7 +374,7 @@ fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         tracing::warn!("Ray Reconstruction: all {RING_MOST} guide view slots are held by lists; a heap of their own (said once)");
     }
-    Ok((view_heap(device, VIEWS)?, 0))
+    Ok((ViewHeap::new(device, VIEWS)?, 0))
 }
 
 /// The conversion's outputs.
@@ -476,12 +512,12 @@ fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Out
     .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))
 }
 
-/// Writes the conversion's views into slot `slot` of `heap`, a null view
+/// Writes the conversion's views into slot `slot` of `view_heap`, a null view
 /// for an output not made this frame (the shader's writes to it go
 /// nowhere); the slot's start for the root table.
 fn make_views(
     device: &ID3D12Device,
-    heap: &ID3D12DescriptorHeap,
+    view_heap: &ViewHeap,
     slot: usize,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
@@ -494,12 +530,10 @@ fn make_views(
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
     };
+    let (start, gpu_handle) = ring_slot_handles(view_heap.cpu_start, view_heap.gpu_start, view_heap.step, slot);
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * view_heap.step };
     // SAFETY: views of live resources into a slot no list on the card names ([`Ring`]).
     unsafe {
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-        let offset = slot_offset(slot, step);
-        let start = heap.GetCPUDescriptorHandleForHeapStart().ptr + offset;
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
         for (i, input) in inputs.iter().enumerate() {
             device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
         }
@@ -515,8 +549,8 @@ fn make_views(
             };
             device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
         }
-        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
+    gpu_handle
 }
 
 /// The outputs in the order of the shader's `u0..u4`.
@@ -555,21 +589,21 @@ pub(super) fn record(
     let made = made(&host.device, kinds)?;
     let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
-    let (heap, slot) =
+    let (view_heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
+    let table = make_views(&host.device, &view_heap, slot, inputs, hit, color, &present);
     let words = constants(render, view, hit.is_some(), color.is_some());
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
-    list.keep(&heap);
+    list.keep(&view_heap.heap);
 
     let (to_uav, to_srv) = barriers_for(&present);
     list.note_gpu_work();
     record_textures(&list.list, &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {
-        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.list.SetDescriptorHeaps(&[Some(view_heap.heap)]);
         list.list.SetComputeRootSignature(&made.root);
         list.list.SetPipelineState(&made.pso);
         list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
@@ -666,6 +700,22 @@ mod tests {
     }
 
     #[test]
+    fn view_ring_slot_handles_advance_by_pass_stride_and_wrap() {
+        let step = 32;
+        let (cpu0, gpu0) = ring_slot_handles(0x1000, 0x2000_0000, step, 0);
+        assert_eq!(cpu0.ptr, 0x1000);
+        assert_eq!(gpu0.ptr, 0x2000_0000);
+
+        let (cpu3, gpu3) = ring_slot_handles(0x1000, 0x2000_0000, step, 3);
+        assert_eq!(cpu3.ptr, 0x1000 + 3 * VIEWS as usize * step);
+        assert_eq!(gpu3.ptr, 0x2000_0000 + (3 * VIEWS as usize * step) as u64);
+
+        let (cpu_wrap, gpu_wrap) = ring_slot_handles(0x1000, 0x2000_0000, step, 3 % RING_SLOTS);
+        assert_eq!(cpu_wrap.ptr, cpu3.ptr);
+        assert_eq!(gpu_wrap.ptr, gpu3.ptr);
+    }
+
+    #[test]
     fn one_heap_serves_every_frame_once_each_list_has_run() {
         let (mut ring, mut made) = (None, 0);
         let mut slots = Vec::new();
@@ -735,12 +785,12 @@ mod tests {
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");
-        let held = |ring: &Ring<ID3D12DescriptorHeap>| ring.tokens.iter().filter(|t| Arc::strong_count(t) > 1).count();
+        let held = |ring: &Ring<ViewHeap>| ring.tokens.iter().filter(|t| Arc::strong_count(t) > 1).count();
         {
             let ring = RING.lock().unwrap();
             let ring = ring.0.as_ref().expect("the ring is made");
             assert_eq!(ring.tokens.len(), RING_SLOTS, "two conversions fit the first ring");
-            assert!(list.kept_for_test(&ring.heap), "the list keeps the ring's heap");
+            assert!(list.kept_for_test(&ring.heap.heap), "the list keeps the ring's heap");
             assert_eq!(held(ring), 2, "each conversion holds its own slot");
         }
         list.close();

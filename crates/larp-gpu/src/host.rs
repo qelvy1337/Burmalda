@@ -17,11 +17,61 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 
+use std::sync::LazyLock;
+
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    !value
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| {
+            let value = value.trim();
+            value == "0"
+                || value.eq_ignore_ascii_case("off")
+                || value.eq_ignore_ascii_case("false")
+                || value.eq_ignore_ascii_case("no")
+        })
+}
+
+fn opt_skip_untouched_lists() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let enabled = flag_on(std::env::var_os("LARP_OPT_SKIP_UNTOUCHED_LISTS").as_deref());
+        tracing::info!(enabled, "LARP_OPT_SKIP_UNTOUCHED_LISTS: skip untouched title command lists");
+        enabled
+    });
+    *ON
+}
+
+/// Decides whether to submit the native title command list in [`Host::submit`].
+/// Both flag states preserve m27's `(own || has_gpu_work)` gate so
+/// `LARP_OPT_SKIP_UNTOUCHED_LISTS=0` restores exact m27 behavior and `=1` never
+/// re-submits empty lists (`!has_gpu_work`) that m27 already skipped.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn should_send_title_list(
+    released: bool,
+    folded: bool,
+    own: bool,
+    has_gpu_work: bool,
+    skip_untouched_enabled: bool,
+    had_deferred: bool,
+    write_mark: bool,
+    named_empty: bool,
+) -> bool {
+    if released || folded {
+        return false;
+    }
+    let baseline = own || has_gpu_work;
+    if !skip_untouched_enabled {
+        return baseline;
+    }
+    let skip_untouched = !own && !had_deferred && !write_mark && !has_gpu_work && named_empty;
+    baseline && !skip_untouched
+}
 
 mod cardwait;
 mod sweepfree;
@@ -408,9 +458,186 @@ impl<R: std::borrow::Borrow<ID3D12Resource>> CopyUp<R> {
 
 mod copy_stream;
 
+pub(crate) struct DirectCopyUpload {
+    pub(crate) from: usize,
+    pub(crate) at: u64,
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+    pub(crate) class: usize,
+}
+
+impl DirectCopyUpload {
+    #[inline]
+    fn into_upload(self) -> copy_stream::Upload {
+        copy_stream::Upload {
+            to: 0,
+            from: self.from,
+            at: self.at,
+            offset: self.offset,
+            len: self.len,
+            class: self.class,
+        }
+    }
+}
+
+pub(crate) struct DirectCopyPlan(copy_stream::Plan);
+
+impl DirectCopyPlan {
+    pub(crate) fn prepare(n: usize, upload: impl Fn(usize) -> DirectCopyUpload) -> Self {
+        Self(copy_stream::prepare(n, |i| upload(i).into_upload()))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn emit(
+        &self,
+        upload: impl Fn(usize) -> DirectCopyUpload,
+        copy: impl FnMut(usize, u64, u64, u64),
+    ) {
+        self.0.emit(|i| upload(i).into_upload(), copy);
+    }
+}
+
+pub(crate) fn parse_direct_heap_flag(direct_heap: Option<&str>, rebar_direct: Option<&str>) -> bool {
+    let raw = direct_heap
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| rebar_direct.map(str::trim).filter(|s| !s.is_empty()));
+    !matches!(
+        raw.map(|v| v.to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Whether direct CPU-to-VRAM ReBAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`) is
+/// enabled for the fed graphics heap and uploaded buffer objects
+/// (`LARP_DIRECT_HEAP`, with `LARP_REBAR_DIRECT` alias: on by default when
+/// `GPUUploadHeapSupported` is true; set `0`/`off`/`false`/`no` to fall back
+/// to Copy Queue).
+pub(crate) fn rebar_direct() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let direct = std::env::var("LARP_DIRECT_HEAP").ok();
+        let alias = std::env::var("LARP_REBAR_DIRECT").ok();
+        let on = parse_direct_heap_flag(direct.as_deref(), alias.as_deref());
+        if !on {
+            tracing::info!(
+                "ReBAR direct GPU_UPLOAD path disabled (LARP_DIRECT_HEAP / LARP_REBAR_DIRECT = 0); using copy queue"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// Flushes write-combined CPU store buffers before the GPU consumes directly
+/// written `GPU_UPLOAD` memory in an upcoming `ExecuteCommandLists`.
+#[inline]
+pub(crate) fn wc_sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 `_mm_sfence` is always available on x86_64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    std::sync::atomic::fence(Ordering::Release);
+}
+
+/// Copies `len` bytes from cached RAM `src` into write-combined `GPU_UPLOAD`
+/// memory `dst`, using AVX2 non-temporal stores (`_mm256_stream_si256`) on
+/// 32-byte aligned body blocks of `>= 64` bytes to avoid polluting L1/L2 cache
+/// and stream full 64-byte bursts through PCIe WC fill buffers.
+///
+/// Caller must call [`wc_sfence`] after all writes in a submission batch before
+/// the GPU reads `dst`.
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes
+/// of `len` bytes, and the ranges must not overlap.
+#[inline]
+pub(crate) unsafe fn write_wc(src: *const u8, dst: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let has_avx2 = match HAS_AVX2.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let detected = std::arch::is_x86_feature_detected!("avx2");
+                HAS_AVX2.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+                detected
+            }
+        };
+        if len >= 64 && has_avx2 {
+            // SAFETY: CPU feature checked above; caller guarantees disjoint valid slices of `len` bytes.
+            unsafe { write_wc_avx2(src, dst, len) };
+            return;
+        }
+    }
+    // SAFETY: caller guarantees disjoint valid ranges of `len` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn write_wc_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+
+    let head = (32 - (dst as usize & 31)) & 31;
+    if head != 0 {
+        // SAFETY: `len >= 64 > head`; `src` and `dst` cover at least `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        // SAFETY: `head < len`.
+        src = unsafe { src.add(head) };
+        // SAFETY: `head < len`, leaving `dst` 32-byte aligned.
+        dst = unsafe { dst.add(head) };
+        len -= head;
+    }
+    while len >= 64 {
+        // SAFETY: `src` is valid for 64 unaligned bytes; `dst` is 32-byte aligned for 64 bytes.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(32).cast::<__m256i>(), v1);
+            src = src.add(64);
+            dst = dst.add(64);
+        }
+        len -= 64;
+    }
+    if len >= 32 {
+        // SAFETY: `src` is valid for 32 bytes; `dst` is 32-byte aligned for 32 bytes.
+        unsafe {
+            let v = _mm256_loadu_si256(src.cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+    if len != 0 {
+        // SAFETY: remaining `len < 32` bytes are within both buffers.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+}
+
+/// Records direct ReBAR copy traffic for `class` without incrementing copy-queue
+/// command-list or fence-signal counters.
+pub(crate) fn count_direct_copy(class: CopyClass, copies: u64, bytes: u64) {
+    if copies != 0 {
+        COPY_COUNTS[2 * class as usize].fetch_add(copies, Ordering::Relaxed);
+    }
+    if bytes != 0 {
+        COPY_COUNTS[2 * class as usize + 1].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 /// One upload's surviving destination bytes, `[from, to)`.
 #[derive(Clone, Copy)]
-struct CopySpan {
+pub(crate) struct CopySpan {
     copy: usize,
     from: u64,
     to: u64,
@@ -2966,7 +3193,12 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+    let made = if rebar_direct() {
+        host.card_mapped_scratch_buffer(Pool::Bind, size, false)
+    } else {
+        host.card_mapped_buffer(Pool::Bind, size)
+    };
+    if let Some(made) = made {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -7223,7 +7455,45 @@ impl Host {
     /// orders a CPU write into it against that.
     fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("small_send");
-        let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
+        let (owned, direct) = if crate::shadow::owned_sends_waiting() {
+            crate::shadow::owned_sends(number)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if !direct.is_empty() {
+            let unique = crate::shadow::dedup_direct_sends(direct);
+            let mut sent_copies = 0u64;
+            let mut sent_bytes = 0u64;
+            for send in unique {
+                if let Some(dst) = send.copy.direct_data() {
+                    let n = send.bytes.len();
+                    if n != 0 {
+                        // SAFETY: `dst` points to a mapped `GPU_UPLOAD` buffer of at least `n` bytes.
+                        unsafe {
+                            write_wc(send.bytes.as_ptr(), dst, n);
+                        }
+                    }
+                    if send.zero_tail {
+                        let size = (n as u64).next_multiple_of(1 << 16) as usize;
+                        if size > n {
+                            // SAFETY: `dst` maps `size` bytes of placed `GPU_UPLOAD` memory;
+                            // zero the 64 KiB alignment tail on the submit/flush thread because
+                            // placed pieces are unzeroed.
+                            unsafe {
+                                std::ptr::write_bytes(dst.add(n), 0, size - n);
+                            }
+                        }
+                    }
+                    sent_copies += 1;
+                    sent_bytes += n as u64;
+                }
+                retire(send.copy);
+            }
+            if sent_copies != 0 {
+                wc_sfence();
+                count_direct_copy(CopyClass::Object, sent_copies, sent_bytes);
+            }
+        }
         if owned.is_empty() {
             return;
         }
@@ -10369,7 +10639,8 @@ impl Host {
                     settled += waited;
                 }
             }
-            list.run_deferred(&mut batch);
+            let skip_untouched_on = opt_skip_untouched_lists();
+            let (had_deferred, deferred_ends_at_write) = list.run_deferred(&mut batch, skip_untouched_on);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -10381,12 +10652,28 @@ impl Host {
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             let released = list.released();
             let folded = list.fold_barriers(fold_barriers && !released, unique);
-            let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
+            let write_mark = late && if skip_untouched_on { deferred_ends_at_write } else { list.ends_at_write() };
+            let has_gpu_work = list.has_gpu_work();
+            let named_empty = skip_untouched_on
+                && !own
+                && !has_gpu_work
+                && !had_deferred
+                && !write_mark
+                && (!list.has_dirty(DIRTY_NAMED) || list.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+            let send_title_list = should_send_title_list(
+                released,
+                folded.is_some(),
+                own,
+                has_gpu_work,
+                skip_untouched_on,
+                had_deferred,
+                write_mark,
+                named_empty,
+            );
             if let Some(batches) = folded {
                 list.layouts_submitted();
                 queue_barriers(&mut prelude, batches);
             }
-            let write_mark = late && list.ends_at_write();
             #[cfg(feature = "diagnostics")]
             let separate = firsts.is_some();
             #[cfg(not(feature = "diagnostics"))]
@@ -12849,14 +13136,25 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
+    /// Returns `(had_deferred, ends_at_write)`.
+    fn run_deferred(&self, batch: &mut Batch, skip_untouched_on: bool) -> (bool, bool) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        {
+        let (had_deferred, ends_at_write) = {
             let mut deferred = self.deferred();
+            let had_work = !(deferred.copies.is_empty()
+                && deferred.uploads.is_empty()
+                && deferred.kept.is_empty()
+                && deferred.copies_held.is_empty()
+                && deferred.held.is_empty()
+                && deferred.textures.is_empty()
+                && deferred.writes.is_empty()
+                && deferred.backs.is_empty()
+                && deferred.at_close.is_empty());
+            let ends_at_write = deferred.ends_at_write;
             // Fills held for a close that did not come; with the check,
             // those done at the close against their sources now.
             deferred.at_close.run(false);
@@ -12871,7 +13169,8 @@ impl HostList {
             // copies are sent.
             #[cfg(feature = "diagnostics")]
             deferred.fed_reads.check();
-        }
+            (had_work, ends_at_write)
+        };
         // Diagnostics: the pass recorder's executions on the list get their
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
@@ -12881,6 +13180,9 @@ impl HostList {
         }
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if skip_untouched_on && !had_deferred {
+            return (false, ends_at_write);
         }
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
@@ -13078,6 +13380,7 @@ impl HostList {
             PREPARING[0].fetch_add(since(), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        (had_deferred, ends_at_write)
     }
 }
 
@@ -15235,6 +15538,38 @@ impl Host {
         })
     }
 
+    /// Sub-allocated `GPU_UPLOAD` scratch buffer (not zeroed on reuse; for
+    /// callers that write every byte or explicitly zero padding), falling back
+    /// to committed `card_mapped_buffer_as`.
+    #[track_caller]
+    pub(crate) fn card_mapped_scratch_buffer(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.card_mapped_supported() {
+            return None;
+        }
+        let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
+        if let Some(buffer) = crate::heaps::buffer(
+            &self.device,
+            crate::heaps::Kind::GpuUpload,
+            pool,
+            size,
+            D3D12_RESOURCE_STATE_COMMON,
+            flags,
+        ) {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a live GPU_UPLOAD placed buffer, mapped whole.
+            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+                note_buffer("placed in card-mapped heap", &buffer, size);
+                return Some((buffer, data.cast()));
+            }
+        }
+        self.card_mapped_buffer_as(pool, size, uav)
+    }
+
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access).
     pub(crate) fn card_mapped_buffer_as(
@@ -15389,6 +15724,49 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Like [`Host::uav_buffer_in_heap`], backed by a `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// heap and mapped for direct CPU writes when ReBAR direct mode is active.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_heap_mapped(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !self.card_mapped_supported() || !rebar_direct() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, "host buffers: no GPU_UPLOAD heap in the card's memory for fed heap");
+                return None;
+            }
+        };
+        let Some(buffer) = self.uav_buffer_from(&heap, 0, size) else {
+            return None;
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: live placed GPU_UPLOAD buffer, mapped whole.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: GPU_UPLOAD fed heap buffer could not be mapped");
+            return None;
+        }
+        crate::made::at("card-mapped buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        note_buffer("unordered access, GPU_UPLOAD over a heap of its own", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
@@ -17014,5 +17392,80 @@ mod mips_retire_batch_tests {
         });
         assert_eq!(retired.len(), 1);
         assert_eq!(retired.front().unwrap().0, 15);
+    }
+
+    #[test]
+    fn write_wc_copies_exact_bytes_across_sizes_and_misalignments() {
+        let mut src = vec![0u8; 4200];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) & 0xFF) as u8;
+        }
+        let mut dst_buf = vec![0xA5u8; 4300];
+        for dst_off in [0usize, 1, 15, 16, 31, 33, 63] {
+            for src_off in [0usize, 3, 19, 32] {
+                for len in [0usize, 1, 7, 31, 32, 63, 64, 65, 95, 96, 127, 128, 1025, 4096] {
+                    dst_buf.fill(0xA5);
+                    // SAFETY: bounded test slices within `src` and `dst_buf`.
+                    unsafe {
+                        super::write_wc(
+                            src.as_ptr().add(src_off),
+                            dst_buf.as_mut_ptr().add(dst_off),
+                            len,
+                        );
+                    }
+                    assert!(dst_buf[..dst_off].iter().all(|&b| b == 0xA5));
+                    assert_eq!(&dst_buf[dst_off..dst_off + len], &src[src_off..src_off + len]);
+                    assert!(dst_buf[dst_off + len..].iter().all(|&b| b == 0xA5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flag_on_and_direct_heap_flag_support_bidirectional_ab_values() {
+        use std::ffi::OsStr;
+
+        assert!(super::flag_on(None));
+        assert!(super::flag_on(Some(OsStr::new(""))));
+        assert!(super::flag_on(Some(OsStr::new("1"))));
+        assert!(super::flag_on(Some(OsStr::new("on"))));
+        assert!(super::flag_on(Some(OsStr::new("true"))));
+        assert!(super::flag_on(Some(OsStr::new("yes"))));
+        for off in ["0", " 0 ", "off", " OFF ", "false", "no"] {
+            assert!(!super::flag_on(Some(OsStr::new(off))), "expected off for {off:?}");
+        }
+
+        assert!(super::parse_direct_heap_flag(None, None));
+        assert!(super::parse_direct_heap_flag(Some("1"), None));
+        assert!(super::parse_direct_heap_flag(Some("yes"), Some("0")));
+        assert!(!super::parse_direct_heap_flag(Some("0"), None));
+        assert!(!super::parse_direct_heap_flag(Some("false"), None));
+        assert!(!super::parse_direct_heap_flag(Some("off"), None));
+        assert!(!super::parse_direct_heap_flag(Some("no"), None));
+        assert!(!super::parse_direct_heap_flag(None, Some("0")));
+        assert!(!super::parse_direct_heap_flag(None, Some("off")));
+        assert!(super::parse_direct_heap_flag(None, Some("1")));
+    }
+
+    #[test]
+    fn skip_untouched_lists_gate_preserves_m27_baseline_for_both_flag_states() {
+        for skip_enabled in [false, true] {
+            // Released or folded lists are never submitted.
+            assert!(!super::should_send_title_list(true, false, true, true, skip_enabled, true, true, false));
+            assert!(!super::should_send_title_list(false, true, true, true, skip_enabled, true, true, false));
+
+            // Layer-owned lists and lists with recorded GPU work are always submitted.
+            assert!(super::should_send_title_list(false, false, true, false, skip_enabled, false, false, true));
+            assert!(super::should_send_title_list(false, false, false, true, skip_enabled, false, false, true));
+
+            // Completely untouched title lists are skipped in both states (matches m27).
+            assert!(!super::should_send_title_list(false, false, false, false, skip_enabled, false, false, true));
+
+            // Lists with no GPU work on `list.list` stay skipped even when deferred work,
+            // bottom-of-pipe write marks, or named textures are present (matches m27).
+            assert!(!super::should_send_title_list(false, false, false, false, skip_enabled, true, false, true));
+            assert!(!super::should_send_title_list(false, false, false, false, skip_enabled, false, true, true));
+            assert!(!super::should_send_title_list(false, false, false, false, skip_enabled, false, false, false));
+        }
     }
 }
