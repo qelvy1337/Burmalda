@@ -25,6 +25,8 @@ param(
 
     [string]$PgoDir = (Join-Path $env:LOCALAPPDATA 'burmalda-pgo\m27'),
     [string]$Target = 'x86_64-pc-windows-msvc',
+    [ValidateSet('x86-64-v3', 'raptorlake', 'alderlake', 'native')]
+    [string]$TargetCpu = 'x86-64-v3',
     [int]$VpCountersPerSite = 6,
     [string]$BinName = 'burmalda',
     [string]$ProfdataPath = ''
@@ -80,7 +82,16 @@ if (-not (Test-Path $llvmProfdata)) {
 
 New-Item -ItemType Directory -Force -Path $PgoDir | Out-Null
 $mergedProfdata = Join-Path $PgoDir 'merged.profdata'
-$releaseDir = Join-Path $resolvedSource "target\$Target\release"
+$targetBase = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+        $env:CARGO_TARGET_DIR
+    } else {
+        Join-Path $resolvedSource $env:CARGO_TARGET_DIR
+    }
+} else {
+    Join-Path $resolvedSource 'target'
+}
+$releaseDir = Join-Path $targetBase "$Target\release"
 $exePath = Join-Path $releaseDir "$BinName.exe"
 $pdbPath = Join-Path $releaseDir "$BinName.pdb"
 $targetEnvVar = 'CARGO_TARGET_' + ($Target.ToUpperInvariant() -replace '-', '_') + '_RUSTFLAGS'
@@ -108,7 +119,7 @@ try {
 
             $pgoCfgFlag = if ($BinName -eq 'vodka') { 'vodka_pgo_flush' } else { 'burmalda_pgo_flush' }
             $pass1Flags = @(
-                '-C', 'target-cpu=x86-64-v3',
+                '-C', "target-cpu=$TargetCpu",
                 '--cfg', $pgoCfgFlag,
                 '-C', "profile-generate=$PgoDir",
                 '-C', "llvm-args=-vp-counters-per-site=$VpCountersPerSite"
@@ -155,7 +166,7 @@ try {
                 throw "Missing $activeProfdata for Pass 2. Run -Phase Merge first or pass -ProfdataPath."
             }
             $pass2Flags = @(
-                '-C', 'target-cpu=x86-64-v3',
+                '-C', "target-cpu=$TargetCpu",
                 '-C', "profile-use=$activeProfdata",
                 '-C', 'llvm-args=-pgo-warn-missing-function'
             )
@@ -170,8 +181,8 @@ try {
             $hotPattern = 'stage_lists|larp_read_in_place|State\.\.bind|list_entry|dsp\.\.run|subframe|run_guarded|execute_indirect|heapfeed|HostList\.\.clear|hash mismatch'
             $badMatches = @(Select-String -Path $pass2Log -Pattern $hotPattern)
             if ($badMatches.Count -gt 0) {
-                Write-Warning "Detected missing/mismatch warnings on hot symbols or CFG hash mismatches:"
                 $badMatches | Select-Object -First 25 | ForEach-Object { Write-Warning $_.Line }
+                throw "PGO Pass 2 aborted: detected $($badMatches.Count) missing/mismatch warning(s) on hot symbols or CFG hash mismatches (see $pass2Log). Re-run -Phase Generate and -Phase Merge on the current source."
             } else {
                 Write-Host "OK: zero hot-symbol missing/hash-mismatch warnings." -ForegroundColor Green
             }
