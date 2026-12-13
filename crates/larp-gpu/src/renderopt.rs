@@ -2,18 +2,25 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_UNKNOWN,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ID3D12Resource,
+};
 
 fn enabled(var: &str) -> bool {
     // Opt-in (=1/on): A/B benchmark on Ryzen 5 7600 + RTX 3070 measured +4.1 FPS
     // median (+6.5 FPS on 500-2000 draws) with renderopt off alongside VODKA's
     // #1712 lock-free sampler fast path and pre-decoded descriptor records.
-    std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    std::env::var(var).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn parse_release_held(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
+    *ENABLED.get_or_init(|| parse_release_held(std::env::var("LARP_OPT_RELEASE_HELD").ok().as_deref()))
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
@@ -206,6 +213,7 @@ const SLICE: usize = 256;
 struct Reaped {
     resource: ID3D12Resource,
     bytes: u64,
+    is_target: bool,
 }
 // SAFETY: D3D12 resources are free-threaded. The worker drops these references.
 unsafe impl Send for Reaped {}
@@ -223,17 +231,23 @@ static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
 });
 static WAKE: Condvar = Condvar::new();
 
-fn last_bytes(resource: &ID3D12Resource) -> u64 {
-    if crate::host::references(resource) != 1 {
-        return 0;
-    }
+fn is_target_desc(desc: &D3D12_RESOURCE_DESC) -> bool {
+    let target_flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    (desc.Flags & target_flags).0 != 0 || desc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN
+}
+
+fn inspect_reaped(resource: &ID3D12Resource) -> (u64, bool) {
     // SAFETY: a live resource.
     let desc = unsafe { resource.GetDesc() };
+    let is_target = is_target_desc(&desc);
+    if crate::host::references(resource) != 1 {
+        return (0, is_target);
+    }
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        return desc.Width;
+        return (desc.Width, is_target);
     }
     let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
-    texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
+    (texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3, is_target)
 }
 
 fn reaper() {
@@ -256,10 +270,14 @@ fn reaper() {
         }
         let count = slice.len();
         let bytes: u64 = slice.iter().map(|r: &Reaped| r.bytes).sum();
+        let mut any_target = false;
         for item in slice.drain(..) {
+            any_target |= item.is_target;
             drop(item.resource);
         }
-        crate::host::invalidate_target_views();
+        if any_target {
+            crate::host::invalidate_target_views();
+        }
         {
             let mut backlog = lock(&BACKLOG);
             backlog.objects -= count;
@@ -289,9 +307,13 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
         return;
     }
     let items: Vec<_> = resources
-        .map(|resource| Reaped {
-            bytes: last_bytes(&resource),
-            resource,
+        .map(|resource| {
+            let (bytes, is_target) = inspect_reaped(&resource);
+            Reaped {
+                resource,
+                bytes,
+                is_target,
+            }
         })
         .collect();
     let mut overflow = Vec::new();
@@ -310,5 +332,69 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
     if wake {
         WAKE.notify_one();
     }
+    let overflow_target = overflow.iter().any(|r| r.is_target);
     drop(overflow);
+    if overflow_target {
+        crate::host::invalidate_target_views();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_DIMENSION_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_FLAG_NONE,
+    };
+
+    use super::{is_target_desc, parse_release_held};
+
+    #[test]
+    fn release_held_is_bidirectional_and_defaults_on() {
+        for on in [None, Some(""), Some(" "), Some("1"), Some("on"), Some("TRUE"), Some("yes")] {
+            assert!(parse_release_held(on), "{on:?} should enable release_held");
+        }
+        for off in ["0", "off", "OFF", " false ", "no", "NO", "\t0\r\n"] {
+            assert!(!parse_release_held(Some(off)), "{off:?} should disable release_held");
+        }
+    }
+
+    #[test]
+    fn is_target_desc_distinguishes_targets_from_buffers_and_srv_textures() {
+        let buffer = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        assert!(!is_target_desc(&buffer));
+
+        let srv_uav_tex = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(!is_target_desc(&srv_uav_tex));
+
+        let rtv_tex = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        assert!(is_target_desc(&rtv_tex));
+
+        let dsv_tex = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        assert!(is_target_desc(&dsv_tex));
+
+        let unknown = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        assert!(is_target_desc(&unknown));
+    }
 }

@@ -314,7 +314,7 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
-/// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
+/// Whether the card's budget is under [`SHARE_UNDER`] (up to 12 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
 pub(crate) fn tight_budget() -> bool {
@@ -326,10 +326,9 @@ pub(crate) fn tight_budget() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// ([`share_pool`]) and compact 32 MiB texture heaps are chosen ([`tight_budget`]):
+/// covers up to 12 GB GPUs (e.g. RTX 3080 Ti ~10.5 GB budget) running Series X + FG.
+const SHARE_UNDER: u64 = 13 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -427,6 +426,15 @@ mod tests {
         let f = Figures { used: upscaled, ..f };
         assert_eq!(placement_room_since(f, 0, true), 0);
         assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+    }
+
+    #[test]
+    fn twelve_gb_card_keeps_upscaler_room_under_share_under() {
+        let twelve_gb_budget = 105 * GIB / 10;
+        assert!(twelve_gb_budget < SHARE_UNDER);
+        let plain = placement_cap(twelve_gb_budget, false);
+        let upscaled = placement_cap(twelve_gb_budget, true);
+        assert_eq!(plain - upscaled, UPSCALER_ROOM);
     }
 
     #[test]

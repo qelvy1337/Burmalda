@@ -63,11 +63,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
 };
-use windows::core::Interface;
 
 const PAGE: usize = 64 << 10;
 
@@ -358,7 +357,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             size,
             alignment,
             heap: if one_heap { 0 } else { kind(&m.desc) },
-            bytes: (m.end - address) as u64,
+            bytes: (m.end.saturating_sub(address)) as u64,
             spans,
         });
     }
@@ -376,7 +375,36 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // UNDEFINED barrier. Allowing arbitrary host overlap overwrote those bytes and
     // produced bright red/blue/purple outlines along water edges and silhouettes over
     // water. Limit host overlap to each pair's common console bytes scaled to host size.
+    //
+    // PR #443 (rison1337, issues #295 / #322): even with exact guest page overlap,
+    // the shoreline RGBA32F UAV and R11G11B10_FLOAT RT+UAV have incompatible opaque
+    // native layouts when only partially overlapping — keep them disjoint.
     let limit_overlap = alias_overlap_limit();
+    let common_bytes = |a: &One, b: &One| -> u64 {
+        let mut total = 0u64;
+        for &(pa, a0, a1) in &a.spans {
+            for &(pb, b0, b1) in &b.spans {
+                if pa == pb && a1.min(b1) > a0.max(b0) {
+                    total += (a1.min(b1) - a0.max(b0)) as u64;
+                }
+            }
+        }
+        total
+    };
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if !shares[i][j] {
+                continue;
+            }
+            if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
+                let common = common_bytes(&ones[i], &ones[j]);
+                if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common) {
+                    shares[i][j] = false;
+                    shares[j][i] = false;
+                }
+            }
+        }
+    }
     let common: Vec<Vec<u64>> = if limit_overlap {
         let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
         for (i, one) in ones.iter().enumerate() {
@@ -402,7 +430,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         if !limit_overlap {
             return u64::MAX;
         }
-        allowed_overlap(common[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size)
+        let (a, b) = (&ones[i], &ones[j]);
+        let common = common[i][j];
+        if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
+            return 0;
+        }
+        allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
     };
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
@@ -464,22 +497,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        // larpcity #3789 / #4650: the pool's members are the title's render targets and
-        // depth buffers. Left at WDDM's default priority on cards under 10 GiB, this heap
-        // (about 0.5 GiB) is the first thing the system moves to PC memory when a new heap
-        // needs room, and the wait for the card then stays at ~100 ms a frame (#4650:
-        // 25.9 -> 7.7 fps without it, 26.5 -> 18-20 fps with it). Keep it at HIGH, as
-        // LarpCity does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
-        // turns it off).
-        if alias_pool_high()
-            && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
-            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
-        {
-            let objects = [Some(pageable)];
-            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
-            // SAFETY: single valid heap pageable and matching priority pointer.
-            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
-        }
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -563,28 +580,55 @@ pub(crate) fn report() {
     );
 }
 
-/// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`
-/// (`LARP_RESIDENCY_ALIAS_POOL`: unset or anything but `0` is on), on every card.
-fn alias_pool_high() -> bool {
+fn parse_default_on_flag(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether alias-pool host overlaps are bounded to each pair's common console bytes
+/// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or `1`/`on`/`true`/`yes` is on; `0`/`off`/`false`/`no` is off; issue #215 / larpcity #1816).
+fn alias_overlap_limit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_RESIDENCY_ALIAS_POOL")
-            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
-        tracing::info!(on, "alias pool: heaps at HIGH residency priority (LARP_RESIDENCY_ALIAS_POOL)");
+        let on = parse_default_on_flag(std::env::var("LARP_ALIAS_OVERLAP_LIMIT").ok().as_deref());
+        tracing::info!(on, "alias pool: common-byte overlap limit (LARP_ALIAS_OVERLAP_LIMIT)");
         on
     })
 }
 
-/// Whether alias-pool host overlaps are bounded to each pair's common console bytes
-/// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; issue #215 / larpcity #1816).
-fn alias_overlap_limit() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ALIAS_OVERLAP_LIMIT")
-            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
-        tracing::info!(on, "alias pool: common-byte overlap limit (LARP_ALIAS_OVERLAP_LIMIT)");
-        on
-    })
+/// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
+/// R11G11B10_FLOAT RT+UAV pair (PR #443, rison1337; issues #295 / #322).
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// The shoreline pass writes an RGBA32F UAV (691c456b95e4519f) and later
+/// samples it (ee153b918d4ef2c9). A packed-float render target aliases
+/// part of it on the console. On D3D12 those textures have opaque native
+/// layouts: even matching the guest page offsets left a blue fringe (#322).
+fn incompatible_float_alias(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    is_shoreline_float_pair(a, b)
 }
 
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`
@@ -598,7 +642,43 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::allowed_overlap;
+    use super::{allowed_overlap, incompatible_float_alias, parse_default_on_flag};
+
+    #[test]
+    fn alias_overlap_limit_flag_parses_bidirectional_values() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("TRUE"), Some("yes")] {
+            assert!(parse_default_on_flag(on), "{on:?} should enable overlap limit");
+        }
+        for off in ["0", "off", "OFF", " false ", "no", "NO"] {
+            assert!(!parse_default_on_flag(Some(off)), "{off:?} should disable overlap limit");
+        }
+    }
+
+    #[test]
+    fn shoreline_float_views_cannot_share_a_partial_allocation() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        let full = 4 << 20;
+        let part = 960 << 10;
+        assert!(incompatible_float_alias((&storage, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, part), (&storage, full), part));
+        assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+    }
 
     #[test]
     fn allowed_overlap_scales_common_console_bytes_to_host_size() {

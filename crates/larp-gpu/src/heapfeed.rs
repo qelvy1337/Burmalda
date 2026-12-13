@@ -1574,12 +1574,18 @@ fn writers_done(generation: usize) {
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
-        } else if spins < 320 {
-            since.get_or_insert_with(std::time::Instant::now);
-            std::thread::yield_now();
         } else {
-            since.get_or_insert_with(std::time::Instant::now);
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            let started = *since.get_or_insert_with(std::time::Instant::now);
+            // Escalate from `SwitchToThread` (`yield_now`) to a 1 ms sleep only
+            // after an actual `LONG_WAIT` (2 ms) stall: on high-core hybrid CPUs
+            // title writers copy in parallel on another core and 320 spins
+            // (~20-50 us) falsely triggered 1-2 ms sleeps, doubling
+            // `writers_wait` and spiking frame-to-frame jitter.
+            if (spins & 63) == 0 && started.elapsed() >= LONG_WAIT {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
     if let Some(since) = since {
