@@ -405,6 +405,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "DpadLeft", aliases: &[], label: "D-Pad Left", about: "D-Pad Left / Vehicle Menu.", default_text: "Left" },
     ControlMeta { key: "DpadRight", aliases: &[], label: "D-Pad Right / Interact", about: "D-Pad Right / Context Interact / Partner Menu.", default_text: "E, Right" },
     ControlMeta { key: "Handbrake", aliases: &[], label: "Driving Handbrake (A)", about: "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space=X to jump).", default_text: "Space" },
+    ControlMeta { key: "VehicleB", aliases: &["vehicle_b", "BikeJump"], label: "Bike Jump / Vehicle B (B)", about: "While driving (KeyboardDriving=1): presses Xbox B (bunny-hop on bikes, headlights/cancel in vehicles) and suppresses that key's on-foot action.", default_text: "B" },
     ControlMeta { key: "AircraftYawLeft", aliases: &["aircraft_yaw_left", "YawLeft"], label: "Aircraft Yaw Left (X)", about: "Yaw left in aircraft when KeyboardDriving=1 (Space fires RB when Q is yaw).", default_text: "Q" },
     ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
     ControlMeta { key: "Headlights", aliases: &["headlights"], label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
@@ -447,6 +448,7 @@ SwitchShoulder = X
 Dive = Ctrl
 VehicleAim = Mouse2
 Handbrake = Space
+VehicleB = B
 AircraftYawLeft = Q
 AircraftYawRight = E
 Focus = CapsLock, Mouse4
@@ -540,6 +542,9 @@ struct Bindings {
     /// Land-vehicle handbrake key (`Seat::Driver` -> `A`; default Space; yields to `X`
     /// on boats for boat-to-boat jump and in Cinematic Camera for Auto Drive).
     handbrake: u8,
+    /// While driving (`Seat::Driver | Seat::BoatDriver`): presses Xbox `B` (bike
+    /// bunny-hop / vehicle cancel) and suppresses that key's on-foot action (default `B`).
+    vehicle_b: u8,
     /// Aircraft yaw left / right keys (`Seat::AircraftPilot` -> `X` / `B`; default Q / E).
     aircraft_yaw_left: u8,
     aircraft_yaw_right: u8,
@@ -730,6 +735,14 @@ fn parse_clamped_f32(input: &str, min: f32, max: f32) -> Option<f32> {
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {
+    let (b, unknown) = parse_inner(file)?;
+    for (line, key) in unknown {
+        tracing::warn!(line, key, "bindings.ini: ignoring unknown key");
+    }
+    Ok(b)
+}
+
+fn parse_inner(file: &str) -> Result<(Bindings, Vec<(usize, String)>), String> {
     let mut b = Bindings {
         enabled: true,
         buttons: Vec::new(),
@@ -745,10 +758,12 @@ fn parse(file: &str) -> Result<Bindings, String> {
         horn: 0,
         focus: vec![0x14],
         handbrake: 0x20,
+        vehicle_b: b'B',
         aircraft_yaw_left: b'Q',
         aircraft_yaw_right: b'E',
         right_stick_mouse: 0x12,
     };
+    let mut unknown = Vec::new();
     let mut focus_explicit = false;
     for (i, line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -809,11 +824,25 @@ fn parse(file: &str) -> Result<Bindings, String> {
             b.analog_triggers.foot_mode = FootAnalogMode::parse(input).ok_or_else(err)?;
             continue;
         }
-        let trigger_rate = if out.eq_ignore_ascii_case("ThrottleRateUp") || out.eq_ignore_ascii_case("throttle_rate_up") {
+        if out.eq_ignore_ascii_case("DrivingReleaseRate") || out.eq_ignore_ascii_case("driving_release_rate") {
+            let rate = parse_clamped_f32(input, 0.2, 1000.0).ok_or_else(err)?;
+            b.analog_triggers.drive_throttle_down = rate;
+            b.analog_triggers.drive_brake_down = rate;
+            continue;
+        }
+        let trigger_rate = if out.eq_ignore_ascii_case("ThrottleRateUp")
+            || out.eq_ignore_ascii_case("throttle_rate_up")
+            || out.eq_ignore_ascii_case("DrivingThrottleRate")
+            || out.eq_ignore_ascii_case("driving_throttle_rate")
+        {
             Some(&mut b.analog_triggers.drive_throttle_up)
         } else if out.eq_ignore_ascii_case("ThrottleRateDown") || out.eq_ignore_ascii_case("throttle_rate_down") {
             Some(&mut b.analog_triggers.drive_throttle_down)
-        } else if out.eq_ignore_ascii_case("BrakeRateUp") || out.eq_ignore_ascii_case("brake_rate_up") {
+        } else if out.eq_ignore_ascii_case("BrakeRateUp")
+            || out.eq_ignore_ascii_case("brake_rate_up")
+            || out.eq_ignore_ascii_case("DrivingBrakeRate")
+            || out.eq_ignore_ascii_case("driving_brake_rate")
+        {
             Some(&mut b.analog_triggers.drive_brake_up)
         } else if out.eq_ignore_ascii_case("BrakeRateDown") || out.eq_ignore_ascii_case("brake_rate_down") {
             Some(&mut b.analog_triggers.drive_brake_down)
@@ -879,6 +908,13 @@ fn parse(file: &str) -> Result<Bindings, String> {
             b.handbrake = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
             continue;
         }
+        if out.eq_ignore_ascii_case("VehicleB")
+            || out.eq_ignore_ascii_case("vehicle_b")
+            || out.eq_ignore_ascii_case("BikeJump")
+        {
+            b.vehicle_b = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            continue;
+        }
         if out.eq_ignore_ascii_case("AircraftYawLeft")
             || out.eq_ignore_ascii_case("aircraft_yaw_left")
             || out.eq_ignore_ascii_case("YawLeft")
@@ -901,7 +937,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         let target_btn = BUTTONS.iter().find(|(name, _)| name.eq_ignore_ascii_case(out)).map(|(_, bit)| *bit);
         let target_axis = AXES.iter().position(|s| s.eq_ignore_ascii_case(out));
         if !target_is_sprint && target_btn.is_none() && target_axis.is_none() {
-            tracing::warn!(line = i + 1, key = out, "bindings.ini: ignoring unknown key");
+            unknown.push((i + 1, out.to_owned()));
             continue;
         }
         let keys = if is_unbound(input) {
@@ -917,7 +953,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
             b.axes[index].extend(keys);
         }
     }
-    Ok(b)
+    Ok((b, unknown))
 }
 
 struct LiveStore {
@@ -1270,6 +1306,12 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     if control_key.eq_ignore_ascii_case("Handbrake") {
         return fmt_one(b.handbrake);
     }
+    if control_key.eq_ignore_ascii_case("VehicleB")
+        || control_key.eq_ignore_ascii_case("vehicle_b")
+        || control_key.eq_ignore_ascii_case("BikeJump")
+    {
+        return fmt_one(b.vehicle_b);
+    }
     if control_key.eq_ignore_ascii_case("AircraftYawLeft") {
         return fmt_one(b.aircraft_yaw_left);
     }
@@ -1586,6 +1628,7 @@ fn eval_pad(
         && !quick_nav_held
         && !veh_context
         && b.handbrake != 0;
+    let vehicle_b_active = driving && !quick_nav_held && b.vehicle_b != 0;
     let lean_active = driving && lean_vehicle && !veh_context;
     let piloting = in_world && seat == Seat::AircraftPilot && !quick_nav_held;
     let yaw_left_vk = if piloting { b.aircraft_yaw_left } else { 0 };
@@ -1625,6 +1668,7 @@ fn eval_pad(
         .filter(|&&(vk, _)| {
             !(lean_active && lean_key(vk))
                 && !(handbrake_active && vk == b.handbrake)
+                && !(vehicle_b_active && vk == b.vehicle_b)
                 && !(yaw_left_vk != 0 && vk == yaw_left_vk)
                 && !(yaw_right_vk != 0 && vk == yaw_right_vk)
                 && !(shoot_fallback_vk != 0 && vk == shoot_fallback_vk)
@@ -1636,6 +1680,9 @@ fn eval_pad(
 
     if handbrake_active && held(b.handbrake) {
         buttons |= A;
+    }
+    if vehicle_b_active && held(b.vehicle_b) {
+        buttons |= B;
     }
     if yaw_left_vk != 0 && held(yaw_left_vk) {
         buttons |= X;
@@ -2741,6 +2788,171 @@ mod tests {
         assert!(should_smooth_triggers(false, false, FootAnalogMode::Always, true, false, false));
         assert!(!should_smooth_triggers(false, true, FootAnalogMode::Always, false, true, true));
         assert!(!should_smooth_triggers(false, false, FootAnalogMode::Off, false, true, true));
+    }
+
+    #[test]
+    fn vehicle_b_emits_b_only_while_driving_and_suppresses_on_foot_action() {
+        let b = parse("X = B\nVehicleB = B\n").expect("vehicle_b parses");
+        let walk = eval_pad(
+            &b,
+            |vk| vk == b'B',
+            &[ks(b'B')],
+            Seat::None,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            false,
+            false,
+        );
+        assert_eq!(walk.buttons, X);
+        let drive = eval_pad(
+            &b,
+            |vk| vk == b'B',
+            &[ks(b'B')],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            false,
+            false,
+        );
+        assert_eq!(drive.buttons, B);
+        let boat = eval_pad(
+            &b,
+            |vk| vk == b'B',
+            &[ks(b'B')],
+            Seat::BoatDriver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            false,
+            false,
+        );
+        assert_eq!(boat.buttons, B);
+    }
+
+    #[test]
+    fn vodka_3080ti_bindings_ini_parses_all_keys_without_unknowns() {
+        const VODKA_BINDINGS: &str = "\
+# Edit while the game is closed, or live via F10 -> Controls / VODKA Launcher.
+# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F7 = first-person, F8 = auto-center, [/] = AimSensitivity
+Sensitivity = 0.135
+NativeAim = 1
+AimSensitivity = 0.0010
+InvertY = 0
+MenuMouse = 1
+Prompts = auto
+KeyboardDriving = 1
+VehicleAutoCenter = off
+DrivingThrottleRate = 3
+DrivingBrakeRate = 3
+DrivingReleaseRate = 1000
+NativeActions = 1
+WheelWeaponSwitch = 1
+Headlights = H
+QuickThrow = G
+SwitchShoulder = X
+Dive = Ctrl
+VehicleAim = Mouse2
+Handbrake = Space
+VehicleB = B
+AircraftYawLeft = Q
+AircraftYawRight = E
+Focus = CapsLock, Mouse4
+RightStickMouse = Alt
+MoveUp = W
+MoveDown = S
+MoveLeft = A
+MoveRight = D
+Sprint = none
+SprintMode = tap
+RT = Mouse1
+LT = Mouse2
+A = Shift, Enter
+B = R, Backspace
+X = Space, X
+Y = F
+LB = Tab
+RB = Q, Mouse5
+LS = Ctrl
+RS = C, Mouse3
+Menu = Esc
+View = V
+DpadUp = Up
+DpadDown = Down
+DpadLeft = Left
+DpadRight = E, Right
+LookUp = I
+LookDown = K
+LookLeft = J
+LookRight = L
+";
+        let (b, unknown) = parse_inner(VODKA_BINDINGS).expect("Vodka-3080Ti bindings.ini must parse");
+        assert!(unknown.is_empty(), "unexpected unknown keys: {unknown:?}");
+        assert!((b.sensitivity - 0.135).abs() < 1e-6);
+        assert!(b.aim.native);
+        assert_eq!(b.aim.sensitivity, Some(0.0010));
+        assert!(!b.aim.invert_y);
+        assert!(b.aim.menus);
+        assert_eq!(b.prompts, PromptMode::Auto);
+        assert!(b.vehicle.keyboard_driving);
+        assert_eq!(b.vehicle.auto_center, AutoCenterMode::Off);
+        assert_eq!(b.analog_triggers.drive_throttle_up, 3.0);
+        assert_eq!(b.analog_triggers.drive_brake_up, 3.0);
+        assert_eq!(b.analog_triggers.drive_throttle_down, 1000.0);
+        assert_eq!(b.analog_triggers.drive_brake_down, 1000.0);
+        assert!(b.native_actions.enabled);
+        assert!(b.native_actions.wheel_weapon_switch);
+        assert_eq!(b.native_actions.headlights, b'H');
+        assert_eq!(b.native_actions.quick_throw, b'G');
+        assert_eq!(b.native_actions.switch_shoulder, b'X');
+        assert_eq!(b.native_actions.dive, 17);
+        assert_eq!(b.native_actions.vehicle_aim, 2);
+        assert_eq!(b.handbrake, 32);
+        assert_eq!(b.vehicle_b, b'B');
+        assert_eq!(b.aircraft_yaw_left, b'Q');
+        assert_eq!(b.aircraft_yaw_right, b'E');
+        assert_eq!(b.focus, vec![0x14, 5]);
+        assert_eq!(b.right_stick_mouse, 18);
+        assert!(b.sprint.is_empty());
+        assert_eq!(b.sprint_mode, SprintMode::TapA);
+        assert_eq!(b.axes[0], vec![2]);
+        assert_eq!(b.axes[1], vec![1]);
+        assert_eq!(b.axes[2], vec![b'A']);
+        assert_eq!(b.axes[3], vec![b'D']);
+        assert_eq!(b.axes[4], vec![b'S']);
+        assert_eq!(b.axes[5], vec![b'W']);
+        assert_eq!(b.axes[6], vec![b'J']);
+        assert_eq!(b.axes[7], vec![b'L']);
+        assert_eq!(b.axes[8], vec![b'K']);
+        assert_eq!(b.axes[9], vec![b'I']);
+
+        // Verify non-default alias values actually update the target fields.
+        let (custom, custom_unknown) = parse_inner(
+            "DrivingThrottleRate = 4.5\n\
+             DrivingBrakeRate = 2.5\n\
+             DrivingReleaseRate = 250\n\
+             BikeJump = N\n",
+        )
+        .expect("custom driving aliases parse");
+        assert!(custom_unknown.is_empty(), "unexpected unknown keys: {custom_unknown:?}");
+        assert_eq!(custom.analog_triggers.drive_throttle_up, 4.5);
+        assert_eq!(custom.analog_triggers.drive_brake_up, 2.5);
+        assert_eq!(custom.analog_triggers.drive_throttle_down, 250.0);
+        assert_eq!(custom.analog_triggers.drive_brake_down, 250.0);
+        assert_eq!(custom.vehicle_b, b'N');
+
+        let unbound = parse("VehicleB = none\n").expect("unbound VehicleB parses");
+        assert_eq!(unbound.vehicle_b, 0);
     }
 
     fn click_sprint_keys(b: &Bindings) -> Vec<u8> {

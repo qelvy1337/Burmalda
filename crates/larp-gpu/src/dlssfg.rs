@@ -74,7 +74,7 @@
 //! steps aside meanwhile, and DLSS does not take over.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -878,11 +878,37 @@ struct OwnList {
     sent: u64,
 }
 
+const KEPT_SLOTS: usize = 3;
+
+/// Cyclic 3-slot ring so two in-flight frames never alias the current `kept`
+/// texture before their `Present()` finishes.
+struct KeptRing<T> {
+    slots: [T; KEPT_SLOTS],
+    next_slot: AtomicUsize,
+}
+
+impl<T> KeptRing<T> {
+    const fn new(slots: [T; KEPT_SLOTS]) -> Self {
+        Self {
+            slots,
+            next_slot: AtomicUsize::new(0),
+        }
+    }
+
+    fn next(&self) -> (usize, &T) {
+        let slot = self
+            .next_slot
+            .fetch_update(Relaxed, Relaxed, |cur| Some((cur + 1) % KEPT_SLOTS))
+            .unwrap_or(0);
+        (slot, &self.slots[slot])
+    }
+}
+
 /// The pictures of ours a frame goes through: the title's own, kept until
-/// it is shown, and the generated ones; and our copies of the planes the
-/// title lays over its picture, each with the format it is read in.
+/// it is shown (3-slot ring), and the generated ones; and our copies of the
+/// planes the title lays over its picture, each with the format it is read in.
 struct Pictures {
-    kept: ID3D12Resource,
+    kept: KeptRing<ID3D12Resource>,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
@@ -911,7 +937,7 @@ struct Feature {
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
     Generated(usize),
-    Kept,
+    Kept(usize),
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1045,12 +1071,18 @@ impl Presenting {
         self.retiring.push((self.sent, thing));
     }
 
+    /// Keeps `thing` through this frame's `Present()` until the next frame's
+    /// list has finished (for `eValidUntilPresent` Streamline resources).
+    fn retire_after_next(&mut self, thing: Box<dyn std::any::Any + Send>) {
+        self.retiring.push((self.sent + 1, thing));
+    }
+
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
-            Shown::Kept => &pictures.kept,
+            Shown::Kept(slot) => &pictures.kept.slots[slot],
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain.
@@ -1123,9 +1155,9 @@ impl Presenting {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
-                Shown::Kept => {
+                Shown::Kept(slot) => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, Shown::Kept(slot));
                 }
             }
         }
@@ -1162,7 +1194,11 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let kept = KeptRing::new([
+            texture(&desc, PICTURE_REST)?,
+            texture(&desc, PICTURE_REST)?,
+            texture(&desc, PICTURE_REST)?,
+        ]);
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -1439,6 +1475,7 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
+    let (kept_slot, kept_tex) = pictures.kept.next();
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
@@ -1463,8 +1500,8 @@ pub(crate) fn present(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
+            list.ResourceBarrier(&[transition(kept_tex, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyResource(kept_tex, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 list.CopyResource(ours, &plane.0.texture);
@@ -1472,7 +1509,7 @@ pub(crate) fn present(
             }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(
-                &pictures.kept,
+                kept_tex,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
@@ -1488,7 +1525,7 @@ pub(crate) fn present(
                     swap_chain,
                     depth: &inputs.copies.depth,
                     vectors: &inputs.copies.vectors,
-                    picture: &pictures.kept,
+                    picture: kept_tex,
                     output: &pictures.generated[0],
                     size,
                     format,
@@ -1512,7 +1549,7 @@ pub(crate) fn present(
                     .collect();
                 list.ResourceBarrier(&to_show);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            list.ResourceBarrier(&[transition(kept_tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.
@@ -1549,7 +1586,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.show(host, Shown::Kept(kept_slot));
         return true;
     }
     p.failures = 0;
@@ -1564,7 +1601,7 @@ pub(crate) fn present(
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((now + step * each, Shown::Kept(kept_slot)));
     drop(presenting);
     WAITING.notify_one();
     true
@@ -1593,16 +1630,16 @@ fn streamline_off() {
 }
 
 /// The HUD-less picture for Streamline where the title's picture is
-/// stretched to the window: a render target of the window's size and
-/// format, in [`PICTURE_REST`] between uses, made again when either changes.
+/// stretched to the window: a 3-slot ring of render targets of the window's
+/// size and format, in [`PICTURE_REST`] between uses, made again when either changes.
 fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+    static MADE: Mutex<Option<(KeptRing<ID3D12Resource>, [u32; 2], i32)>> = Mutex::new(None);
     let mut made = held(&MADE);
-    if let Some((t, w, f)) = made.as_ref()
+    if let Some((ring, w, f)) = made.as_ref()
         && *w == window
         && *f == format.0
     {
-        return Some(t.clone());
+        return Some(ring.next().1.clone());
     }
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1615,12 +1652,17 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
         Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     };
-    let t = texture(&desc, PICTURE_REST)?;
-    // The one made before may still be read by lists in flight.
-    if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
-        side.retire(Box::new(old));
+    let ring = KeptRing::new([
+        texture(&desc, PICTURE_REST)?,
+        texture(&desc, PICTURE_REST)?,
+        texture(&desc, PICTURE_REST)?,
+    ]);
+    let current = ring.next().1.clone();
+    // The ring made before may still be read by lists and presents in flight.
+    if let Some((old, _, _)) = made.replace((ring, window, format.0)) {
+        side.retire_after_next(Box::new(old));
     }
-    Some(t)
+    Some(current)
 }
 
 /// The title presents a frame with DLSS chosen, `count` frames to be
@@ -1747,8 +1789,9 @@ fn streamline_frame(
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
+    let valid_until_present = fg_valid_until_present();
     let hudless: Option<ID3D12Resource> = if size == window {
-        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
+        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.next().1.clone())
     } else {
         sl_stretched(p, window, format)
     };
@@ -1785,20 +1828,30 @@ fn streamline_frame(
                 texture: &inputs.copies.depth,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.render[0], inputs.render[1]),
+                valid_until_present,
             },
             crate::streamline::Tag {
                 texture: &inputs.copies.vectors,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
+                valid_until_present,
             },
             hudless.as_ref().map(|kept| crate::streamline::Tag {
                 texture: kept,
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
+                valid_until_present,
             }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    if valid_until_present {
+        if let Some(kept) = hudless.clone() {
+            p.retire_after_next(Box::new(kept));
+        }
+        p.retire_after_next(Box::new(inputs.copies.clone()));
+    } else {
+        p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    }
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
@@ -2026,9 +2079,26 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+fn parse_fg_valid_until_present(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn fg_valid_until_present() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let raw = std::env::var("LARP_OPT_FG_VALID_UNTIL_PRESENT").ok();
+        parse_fg_valid_until_present(raw.as_deref())
+    });
+    *ENABLED
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+    use super::{
+        Arc, COPY_SLOTS, CopySlot, KEPT_SLOTS, KeptRing, copy_slot, parse_fg_valid_until_present,
+    };
 
     #[test]
     fn input_copy_pool_uses_only_idle_slots() {
@@ -2041,5 +2111,39 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn kept_ring_rotates_three_slots_without_overwriting_two_in_flight() {
+        let ring = KeptRing::new([Arc::new(10u32), Arc::new(20), Arc::new(30)]);
+        let mut in_flight: Vec<(usize, Arc<u32>)> = Vec::new();
+        let mut visited_slots = Vec::new();
+
+        for frame in 0..9 {
+            let (slot, res) = ring.next();
+            visited_slots.push(slot);
+            assert!(
+                !in_flight.iter().any(|(used_slot, _)| *used_slot == slot),
+                "frame {frame} reused slot {slot} while previous 2 frames still in flight"
+            );
+            in_flight.push((slot, res.clone()));
+            if in_flight.len() > KEPT_SLOTS - 1 {
+                in_flight.remove(0);
+            }
+        }
+
+        assert_eq!(visited_slots, vec![0, 1, 2, 0, 1, 2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn fg_valid_until_present_defaults_on_and_respects_disable_words() {
+        assert!(parse_fg_valid_until_present(None));
+        assert!(parse_fg_valid_until_present(Some("")));
+        for on in ["1", "on", "true", "yes", " TRUE "] {
+            assert!(parse_fg_valid_until_present(Some(on)), "expected on for {on:?}");
+        }
+        for off in ["0", "off", "false", "no", " OFF "] {
+            assert!(!parse_fg_valid_until_present(Some(off)), "expected off for {off:?}");
+        }
     }
 }
