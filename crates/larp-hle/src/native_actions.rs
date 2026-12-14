@@ -303,7 +303,7 @@ const CREATED_TARGETS: [(u32, usize, &str); 2] = [
     (HASH_PREV_WEAPON, SLOT_WHEEL_PREV_FOOT, "INPUT_PREV_WEAPON"),
 ];
 
-/// Rockstar Jenkins one-at-a-time hash (ASCII-lowercased).
+/// Jenkins one-at-a-time hash (ASCII-lowercased).
 pub const fn joaat(name: &str) -> u32 {
     let bytes = name.as_bytes();
     let mut h: u32 = 0;
@@ -1649,7 +1649,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn joaat_matches_known_gtavi_controls() {
+    fn joaat_matches_known_title_controls() {
         assert_eq!(joaat("INPUT_NEXT_WEAPON"), HASH_NEXT_WEAPON);
         assert_eq!(joaat("INPUT_PREV_WEAPON"), HASH_PREV_WEAPON);
         assert_eq!(joaat("INPUT_JUMP"), HASH_JUMP);

@@ -3,12 +3,6 @@ cache/
 data/
 logs/
 /dist/
-/Run-Bench.ps1
-node_modules/
-/apps/launcher/src-tauri/target/
-/apps/launcher/dist/
-/launcher/src-tauri/target/
-/launcher/dist/
 
 *.log
 *.part
