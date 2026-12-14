@@ -3103,6 +3103,43 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
+/// Read-only diagnostic scan of append-only `PLACED_TEXTURES` entries whose host
+/// resource carries any `retired_ids` alias-pool tag (`try_read`, zero mutation).
+pub(crate) fn count_placed_textures_in_pool_heaps(retired_ids: &[u64]) -> usize {
+    if retired_ids.is_empty() {
+        return 0;
+    }
+    let Ok(map) = PLACED_TEXTURES.try_read() else {
+        return 0;
+    };
+    let mut matches = 0usize;
+    for &ptr in map.values() {
+        // SAFETY: `PLACED_TEXTURES` entries are strictly append-only for process lifetime.
+        let res = unsafe { &*(ptr as *const Resource) };
+        let Some((tex, twin)) = res.host.made.get() else {
+            continue;
+        };
+        let mut hit = crate::poolheap::heap_id_of(&tex.texture).is_some_and(|id| retired_ids.contains(&id));
+        if !hit && let Some(twin) = twin {
+            hit = crate::poolheap::heap_id_of(&twin.colour.texture).is_some_and(|id| retired_ids.contains(&id))
+                || twin
+                    .through
+                    .as_ref()
+                    .and_then(crate::poolheap::heap_id_of)
+                    .is_some_and(|id| retired_ids.contains(&id))
+                || twin
+                    .plane
+                    .as_ref()
+                    .and_then(|p| crate::poolheap::heap_id_of(&p.texture))
+                    .is_some_and(|id| retired_ids.contains(&id));
+        }
+        if hit {
+            matches += 1;
+        }
+    }
+    matches
+}
+
 const PLACED_TLS_CAP: usize = 4096;
 
 thread_local! {

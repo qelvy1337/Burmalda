@@ -346,9 +346,9 @@ pub(crate) fn tight_budget() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// (`13 GiB`: covers both 8 GB ~7.2 GiB and 12 GB ~11.3 GiB budgets, leaving
+/// (`10 GiB`: covers 8 GB ~7.2 GiB budgets, leaving 12 GB ~11.3 GiB and
 /// 16 GB+ ~15.1 GiB unshared by default).
-pub(crate) const SHARE_UNDER: u64 = 13 << 30;
+pub(crate) const SHARE_UNDER: u64 = 10 << 30;
 /// Budget under which `texheap` drops block size from 64 MiB to 32 MiB.
 pub(crate) const TIGHT_UNDER: u64 = 13 << 30;
 /// Budget under which `placement_cap()` deducts [`UPSCALER_ROOM`] (8–16 GB).
@@ -464,7 +464,8 @@ mod tests {
     fn twelve_and_sixteen_gb_thresholds_work_and_passthrough_loses_zero() {
         let twelve_gb_budget = 113 * GIB / 10;
         let sixteen_gb_budget = 151 * GIB / 10;
-        assert!(twelve_gb_budget < SHARE_UNDER);
+        assert!(EIGHT_GB_BUDGET < SHARE_UNDER);
+        assert!(twelve_gb_budget >= SHARE_UNDER);
         assert!(twelve_gb_budget < TIGHT_UNDER);
         assert!(sixteen_gb_budget >= SHARE_UNDER);
         assert!(sixteen_gb_budget >= TIGHT_UNDER);

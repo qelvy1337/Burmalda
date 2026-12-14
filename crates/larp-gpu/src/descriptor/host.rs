@@ -1361,6 +1361,83 @@ impl HostHeap {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
+    /// Clears persistent descriptor holds whose backed resource belongs to any of
+    /// `retired_ids`, after the GPU submission fence for those heaps has passed.
+    /// Does not touch `stage.rs` (`OPEN_SETS` / `ORDER.ended`).
+    pub(crate) fn retire_pool_heaps(&self, retired_ids: &[u64]) -> (usize, usize) {
+        if self.sampler || retired_ids.is_empty() {
+            return (0, 0);
+        }
+        let mut cleared_static = 0usize;
+        let mut cleared_dyn = 0usize;
+
+        for index in 0..self.count {
+            let needs_clear = self.kept.get(index as usize).is_some_and(|k| {
+                k.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(crate::poolheap::heap_id_of)
+                    .is_some_and(|id| retired_ids.contains(&id))
+            });
+            if !needs_clear {
+                continue;
+            }
+            // Acquire `made` before re-checking `kept` (matching `unmake_shown` lock order).
+            let mut made = self.made.lock(index);
+            let still_matches = self.kept.get(index as usize).is_some_and(|k| {
+                k.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(crate::poolheap::heap_id_of)
+                    .is_some_and(|id| retired_ids.contains(&id))
+            });
+            if !still_matches {
+                continue;
+            }
+            if made.get() != 0 {
+                self.unmake(&mut made, index);
+            } else {
+                null_view(self.cpu(index));
+                self.set_shift(index, 0);
+                self.keep(index, None);
+            }
+            cleared_static += 1;
+        }
+
+        for (w, word) in self.kept_dynamic.iter().enumerate() {
+            let mut set = word.load(std::sync::atomic::Ordering::Acquire);
+            while set != 0 {
+                let bit = set.trailing_zeros() as usize;
+                set &= set - 1;
+                let rel = w * 64 + bit;
+                if rel >= self.dynamic as usize {
+                    break;
+                }
+                let idx = self.dynamic_base + rel as u32;
+                let Some(slot) = self.kept.get(idx as usize) else { continue };
+                let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let hit = kept
+                    .as_ref()
+                    .and_then(crate::poolheap::heap_id_of)
+                    .is_some_and(|id| retired_ids.contains(&id));
+                if !hit {
+                    continue;
+                }
+                let old = kept.take();
+                drop(kept);
+                self.mark_kept_dynamic(idx, false);
+                null_view(self.cpu(idx));
+                self.set_shift(idx, 0);
+                if let Some(old) = old {
+                    crate::host::retire(old);
+                }
+                cleared_dyn += 1;
+            }
+        }
+
+        (cleared_static, cleared_dyn)
+    }
+
     /// Runs `f`, a write of a slot's record, under the lock every making
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).

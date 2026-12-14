@@ -1,8 +1,11 @@
-target/
-cache/
-data/
-logs/
+/target/
 /dist/
+/Run-Bench.ps1
+node_modules/
+/apps/launcher/src-tauri/target/
+/apps/launcher/dist/
+/launcher/src-tauri/target/
+/launcher/dist/
 
 *.log
 *.part
@@ -12,12 +15,9 @@ logs/
 *.pdb
 *.dmp
 *.mdmp
-*.etl
 *.rpf
 *.xvd
 *.xs
-*.profraw
-*.profdata
 
 # Local runtime downloads and game-derived data.
 /D3D12/
@@ -26,7 +26,10 @@ logs/
 /streamline/
 /sdl3-license.txt
 /.cache/
+/cache/
+/data/
 /dumps/
 /game/
+/logs/
 /saves/
 /storage/

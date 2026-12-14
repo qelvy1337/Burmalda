@@ -1044,76 +1044,20 @@ pub(crate) fn outside_taken(from: usize, to: usize) -> UntakenRuns {
     outside_taken_in(&table.map, from, to)
 }
 
-fn clamp_around_taken_in(
-    map: &BTreeMap<usize, (usize, Owner)>,
-    req_start: usize,
-    req_end: usize,
-    win_start: usize,
-    win_len: usize,
-) -> Option<(usize, usize)> {
-    let win_end = win_start.checked_add(win_len)?;
-    if req_start >= req_end || win_start > req_start || req_end > win_end {
-        return None;
-    }
-    let mut lo = win_start;
-    let mut hi = win_end;
-    for (t_start, t_end, owner) in meeting(map, win_start, win_end) {
-        if owner != Owner::Taken {
-            continue;
-        }
-        if t_start < req_end && t_end > req_start {
-            return None;
-        }
-        if t_end <= req_start {
-            lo = lo.max(t_end);
-        } else if t_start >= req_end {
-            hi = hi.min(t_start);
-        }
-    }
-    if lo > req_start || hi < req_end {
-        return None;
-    }
-    for align in [64usize << 10, 4 << 10, 256, 16, 1] {
-        let mask = align - 1;
-        let aligned_lo = (lo.saturating_add(mask)) & !mask;
-        let aligned_hi = hi & !mask;
-        if aligned_lo <= req_start && aligned_hi >= req_end && aligned_hi > aligned_lo {
-            return Some((aligned_lo, aligned_hi - aligned_lo));
-        }
-    }
-    Some((lo, hi - lo))
-}
-
-/// Clamps `[win_start, win_start + win_len)` around any `Owner::Taken` buffers
-/// while preserving `[req_start, req_end)` and selecting the widest safe page alignment.
-pub(crate) fn clamp_around_taken(
-    req_start: usize,
-    req_end: usize,
-    win_start: usize,
-    win_len: usize,
-) -> Option<(usize, usize)> {
-    let table = OWNED.read();
-    clamp_around_taken_in(&table.map, req_start, req_end, win_start, win_len)
-}
-
 /// The buffer at `[start, start + len)` of the write-combined heap is the
 /// GPU's from now on (`crate::wcheap`). False, and nothing changes, if any
 /// of it is the GPU's already.
 pub(crate) fn take(start: usize, len: usize) -> bool {
     let Some(end) = start.checked_add(len).filter(|_| len > 0) else { return false };
-    {
-        let mut owned = OWNED.write();
-        if !owned.insert_taken(start, end) {
-            return false;
-        }
-        TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
-        TAKEN_NOW[0].fetch_add(1, Relaxed);
-        TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
-        OWNED.fast.publish(&owned);
-        EVER_TAKEN.store(true, Relaxed);
+    let mut owned = OWNED.write();
+    if !owned.insert_taken(start, end) {
+        return false;
     }
-    // Strictly after dropping `OWNED.write()` to avoid any lock inversion with `LOOSE`.
-    crate::shadow::evict_loose_overlapping(start as u64, len as u64);
+    TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
+    TAKEN_NOW[0].fetch_add(1, Relaxed);
+    TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
+    OWNED.fast.publish(&owned);
+    EVER_TAKEN.store(true, Relaxed);
     true
 }
 
@@ -1814,15 +1758,13 @@ pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
 
 /// A window of title memory outside buffers, `[start, start + bytes)` for
 /// an ask of `[at, at + len)` made at `asker`, lies partly over a taken
-/// buffer: it is mirrored as any window, so on the card it shows title
-/// memory's bytes there and not what the GPU wrote into the buffer.
-/// Counted with [`REFUSED`] and said as an error, the first [`SAID_EACH`]
-/// one by one with the buffers met and the frame.
+/// buffer: counted with [`REFUSED`] and logged at `debug` (when the ask's own
+/// reach hits a taken buffer, [`ask_reaches_taken`] logs an error).
 #[cold]
 pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
     let nth = REFUSED[Refused::WindowPart as usize].fetch_add(1, Relaxed) + 1;
     if nth <= SAID_EACH || nth.is_power_of_two() {
-        tracing::error!(
+        tracing::debug!(
             at = format_args!("{at:#x}"),
             len,
             window = format_args!("{start:#x}+{bytes:#x}"),
@@ -1832,6 +1774,28 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
             buffers = %taken_met(start, bytes),
             "memory the GPU owns: a window of title memory outside buffers is made partly over a buffer the \
              GPU owns: it shows title memory's bytes there, not what the GPU holds (the first 16 said, then \
+             each that doubles the count)"
+        );
+    }
+}
+
+pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// An ask's own reach `[at, at + len)` inside loose window `[start, start + bytes)`
+/// intersects a taken buffer (`44218d210e` + `b5cc12afc2`).
+#[cold]
+pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
+    let nth = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
+    if nth <= SAID_EACH || nth.is_power_of_two() {
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            len,
+            window = format_args!("{start:#x}+{bytes:#x}"),
+            asker = %asker,
+            nth,
+            frame = crate::frame::current(),
+            buffers = %taken_met(at, len),
+            "memory the GPU owns: an ask's reach inside a window meets a buffer the GPU owns (the first 16 said, then \
              each that doubles the count)"
         );
     }
@@ -2606,7 +2570,7 @@ mod tests {
     }
 
     #[test]
-    fn outside_taken_and_clamp_around_taken_split_cleanly() {
+    fn outside_taken_splits_cleanly() {
         let mut map = BTreeMap::new();
         map.insert(0x410_0000, (0x412_0000, Owner::Taken));
         map.insert(0x428_0000, (0x42A_0000, Owner::Taken));
@@ -2619,17 +2583,6 @@ mod tests {
                 (0x412_0000, 0x428_0000),
                 (0x42A_0000, 0x440_0000),
             ]
-        );
-
-        // Request inside gap [0x418_0000, 0x419_0000) within 4 MiB [0x400_0000, 0x440_0000)
-        // must clamp tightly between 0x412_0000 and 0x428_0000.
-        let clamped = clamp_around_taken_in(&map, 0x418_0000, 0x419_0000, 0x400_0000, 0x40_0000);
-        assert_eq!(clamped, Some((0x412_0000, 0x428_0000 - 0x412_0000)));
-
-        // Request overlapping a Taken range returns None.
-        assert_eq!(
-            clamp_around_taken_in(&map, 0x411_0000, 0x413_0000, 0x400_0000, 0x40_0000),
-            None
         );
     }
 }
