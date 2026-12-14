@@ -1096,6 +1096,21 @@ pub(crate) fn clamp_around_taken(
     clamp_around_taken_in(&table.map, req_start, req_end, win_start, win_len)
 }
 
+/// Monotonic reset epoch bumped on every title `When::Reset` (`dlss::resetting`),
+/// allowing pre-reset heap view slots in `draw::State::heap_buffers` to skip or
+/// clip ranges already owned by the GPU (`larp #5071`).
+static RESET_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Current frame-reset epoch.
+pub(crate) fn reset_epoch() -> u64 {
+    RESET_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Advances the frame-reset epoch when the title resets its render graph.
+pub(crate) fn bump_reset_epoch() -> u64 {
+    RESET_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
 /// The buffer at `[start, start + len)` of the write-combined heap is the
 /// GPU's from now on (`crate::wcheap`). False, and nothing changes, if any
 /// of it is the GPU's already.
@@ -1380,57 +1395,71 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if title_placed && (kind, flags, protect) != POOL {
         return;
     }
-    let mut owned = OWNED.write();
-    let end = base.saturating_add(len);
-    let mut changed = false;
-    if (kind, flags, protect) == POOL {
-        POOL_PLACEMENTS.fetch_add(1, Relaxed);
-        let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
-        if !held {
-            // One pool at a time: the title releases the whole pool before
-            // it reserves the next (a frame reset, a rebuild), so the
-            // ranges of an earlier one are free addresses by now.
-            let gone: Vec<(usize, usize)> =
-                owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
-            for (b, e) in gone {
-                owned.map.remove(&b);
+    let mut gone_pool: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut owned = OWNED.write();
+        let end = base.saturating_add(len);
+        let mut changed = false;
+        if (kind, flags, protect) == POOL {
+            POOL_PLACEMENTS.fetch_add(1, Relaxed);
+            let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
+            if !held {
+                // One pool at a time: the title releases the whole pool before
+                // it reserves the next (a frame reset, a rebuild), so the
+                // ranges of an earlier one are free addresses by now.
+                let gone: Vec<(usize, usize)> =
+                    owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
+                for (b, e) in gone {
+                    owned.map.remove(&b);
+                    gone_pool.push((b, e));
+                    tracing::debug!(
+                        base = format_args!("{b:#x}"),
+                        len = format_args!("{:#x}", e - b),
+                        "alias pool: a reservation of it was given back: the title reserved its next pool"
+                    );
+                }
+                owned.map.insert(base, (end, Owner::Pool));
+                changed = true;
+                tracing::debug!(
+                    base = format_args!("{base:#x}"),
+                    len = format_args!("{len:#x}"),
+                    "alias pool: its reservation (its memory is the GPU's)"
+                );
+            }
+        } else if owned.pool_count > 0 {
+            let cut: Vec<(usize, usize)> =
+                meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
+            for (b, e) in cut {
                 tracing::debug!(
                     base = format_args!("{b:#x}"),
                     len = format_args!("{:#x}", e - b),
-                    "alias pool: a reservation of it was given back: the title reserved its next pool"
+                    by = format_args!("{base:#x}+{len:#x}"),
+                    "alias pool: a reservation of it was given back: another reservation lies over it"
                 );
+                owned.map.remove(&b);
+                if b < base {
+                    owned.map.insert(b, (base, Owner::Pool));
+                }
+                if end < e {
+                    owned.map.insert(end, (e, Owner::Pool));
+                }
+                let cut_start = b.max(base);
+                let cut_end = e.min(end);
+                if cut_start < cut_end {
+                    gone_pool.push((cut_start, cut_end));
+                }
+                changed = true;
             }
-            owned.map.insert(base, (end, Owner::Pool));
-            changed = true;
-            tracing::debug!(
-                base = format_args!("{base:#x}"),
-                len = format_args!("{len:#x}"),
-                "alias pool: its reservation (its memory is the GPU's)"
-            );
         }
-    } else if owned.pool_count > 0 {
-        let cut: Vec<(usize, usize)> =
-            meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
-        for (b, e) in cut {
-            tracing::debug!(
-                base = format_args!("{b:#x}"),
-                len = format_args!("{:#x}", e - b),
-                by = format_args!("{base:#x}+{len:#x}"),
-                "alias pool: a reservation of it was given back: another reservation lies over it"
-            );
-            owned.map.remove(&b);
-            if b < base {
-                owned.map.insert(b, (base, Owner::Pool));
-            }
-            if end < e {
-                owned.map.insert(end, (e, Owner::Pool));
-            }
-            changed = true;
+        if changed {
+            owned.recompute_bounds();
+            OWNED.fast.publish(&owned);
         }
     }
-    if changed {
-        owned.recompute_bounds();
-        OWNED.fast.publish(&owned);
+    // Retire stale pool-owned shadows strictly AFTER dropping `OWNED.write()`
+    // to prevent lock-order inversion with `shadow::BUFFERS` / `LOOSE`.
+    if !gone_pool.is_empty() {
+        crate::shadow::retire_pool_ranges(&gone_pool);
     }
 }
 
@@ -2631,5 +2660,20 @@ mod tests {
             clamp_around_taken_in(&map, 0x411_0000, 0x413_0000, 0x400_0000, 0x40_0000),
             None
         );
+    }
+
+    #[test]
+    fn own_pool_replacement_retires_old_range_without_deadlock() {
+        let base_a = 0x7a00_0000_0000usize;
+        let base_b = 0x7a01_0000_0000usize;
+        let len = 0x0010_0000usize;
+        own(base_a, len, POOL.0, POOL.1, POOL.2, false);
+        assert!(pool_range_of(base_a).is_some());
+        own(base_b, len, POOL.0, POOL.1, POOL.2, false);
+        assert!(pool_range_of(base_a).is_none());
+        assert_eq!(pool_range_of(base_b), Some((base_b, base_b + len)));
+        // Clean up global OWNED state so unrelated tests stay isolated.
+        own(base_b, len, 0, 0, 0, false);
+        assert!(pool_range_of(base_b).is_none());
     }
 }

@@ -252,6 +252,42 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
+/// Read-only lookup of this executable's current DRS DWORD setting, if any.
+fn read_current(api: &Api) -> Result<Option<u32>, Refused> {
+    let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
+    let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
+
+    let mut handle: Handle = std::ptr::null_mut();
+    // SAFETY: an out pointer for the session's handle.
+    ok(unsafe { (api.create_session)(&mut handle) }, "NvAPI_DRS_CreateSession")?;
+    let session = Session { api, handle };
+    // SAFETY: the session.
+    ok(unsafe { (api.load_settings)(session.handle) }, "NvAPI_DRS_LoadSettings")?;
+
+    let mut profile: Handle = std::ptr::null_mut();
+    let mut application = zeroed::<Application>();
+    application.version = crate::reflex::version::<Application>();
+    // SAFETY: the session, a terminated string of NVAPI's length, and out
+    // pointers for the profile and the application's record.
+    let found =
+        unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
+    if found == EXECUTABLE_NOT_FOUND {
+        return Ok(None);
+    }
+    ok(found, "NvAPI_DRS_FindApplicationByName")?;
+
+    let mut setting = zeroed::<Setting>();
+    setting.version = crate::reflex::version::<Setting>();
+    // SAFETY: the session, the profile and an out structure.
+    let status = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *setting) };
+    match status {
+        0 if setting.kind == 0 => Ok(Some(setting.current.dword)),
+        0 => Err(format!("the setting is of type {}, not a DWORD", setting.kind).into()),
+        SETTING_NOT_FOUND => Ok(None),
+        _ => Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
+    }
+}
+
 /// Has the bit in the setting of this program's profile (the module's
 /// comment), through `api`.
 fn write(api: &Api) -> Result<Done, Refused> {
@@ -351,6 +387,11 @@ pub fn ensure() -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
+    if let Ok(Some(now)) = read_current(&api)
+        && (now & BIT) == BIT
+    {
+        return Outcome::Set(now);
+    }
     match write(&api) {
         Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
@@ -381,7 +422,7 @@ pub(crate) fn apply() {
             bit = format_args!("{BIT:#010x}"),
             why,
             "NVIDIA driver profile: the shader heap setting is not set, and writing it needs administrator rights: \
-             run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
+             run `burmalda --apply-nvprofile` (or `burmalda nvprofile`) as administrator once, or set \
              it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
         Outcome::Refused { why, needs_administrator: false } => tracing::warn!(

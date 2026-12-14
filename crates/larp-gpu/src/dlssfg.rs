@@ -74,7 +74,7 @@
 //! steps aside meanwhile, and DLSS does not take over.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -233,6 +233,101 @@ fn chosen() -> Generator {
     }
 }
 
+pub(crate) fn active() -> bool {
+    !RELEASING.load(Acquire) && (generated_each() > 0 || crate::xefg::presents())
+}
+
+pub(crate) fn offered_or_active() -> bool {
+    active() || (asked() > 0 && offered().is_ok())
+}
+
+pub(crate) fn note_resetting() {
+    if running() == Some(Generator::Dlss) || SL_EACH.load(Relaxed) != 0 {
+        NEEDS_RESET_RELEASE.store(true, Release);
+    }
+}
+
+/// Exact Streamline `#1574` surface format parity for `HUDLessColor` and `UIColorAndAlpha`:
+/// HDR10 uses `R16G16B16A16_FLOAT` (`10`) for `UIColorAndAlpha` (Streamline forbids 2-bit alpha there).
+pub(crate) fn ui_recomp_formats(hdr: bool) -> (DXGI_FORMAT, DXGI_FORMAT) {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+    if hdr {
+        (DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT)
+    } else {
+        (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM)
+    }
+}
+
+fn copy_slot_limit_for(budget: u64) -> usize {
+    if budget > 0 && budget < (9 << 30) { 4 } else { COPY_SLOTS }
+}
+
+fn env_fg_ui_recomp() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_FG_UI_RECOMP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+fn env_defer_retire() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_FG_DEFER_RETIRE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+fn allow_tight_fg() -> bool {
+    static ALLOW: OnceLock<bool> = OnceLock::new();
+    *ALLOW.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_PASSTHROUGH_FG_ALLOW_TIGHT").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
+        )
+    })
+}
+
+fn ui_recomp_allowed(window: [u32; 2], hdr: bool, budget: u64) -> bool {
+    if !env_fg_ui_recomp() {
+        return false;
+    }
+    !(budget > 0 && budget < (9 << 30) && (window[0] > 1920 || hdr))
+}
+
+/// Enforces `C7` `<9 GiB` VRAM guards while allowing Series X 1080p DLSS/FSR Quality + 2x FG.
+pub(crate) fn passthrough_fg_vram_ok(
+    out: [u32; 2],
+    budget: u64,
+    series_x: bool,
+    native_or_pt: bool,
+) -> Result<(), String> {
+    if allow_tight_fg() {
+        return Ok(());
+    }
+    if budget > 0 && budget < (9 << 30) {
+        if out[0] > 1920 || out[1] > 1080 {
+            return Err(format!(
+                "blocked on {} MiB VRAM at {}x{}: >1080p FG exceeds 8 GB budget (set LARP_PASSTHROUGH_FG_ALLOW_TIGHT=1 to override)",
+                budget >> 20, out[0], out[1]
+            ));
+        }
+        if series_x && native_or_pt {
+            return Err(format!(
+                "blocked on {} MiB VRAM for Series X 1:1 native/passthrough (use DLSS/FSR Quality for 1080p FG)",
+                budget >> 20
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The generator that generates when frames are asked for, and the most
 /// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
@@ -240,14 +335,21 @@ fn chosen() -> Generator {
 /// failures, ...).
 pub fn offered() -> Result<(Generator, u32), String> {
     let generator = chosen();
-    offered_by(generator).map(|most| (generator, most)).map_err(|why| {
+    let most = offered_by(generator).map_err(|why| {
         if ASKED_GENERATOR.load(Relaxed) == 0 {
             let fsr = offered_by(Generator::Fsr).err().unwrap_or_default();
             format!("DLSS: {why}; FSR: {fsr}")
         } else {
             format!("{}: {why}", generator.name())
         }
-    })
+    })?;
+    passthrough_fg_vram_ok(
+        crate::cardmem::output_size(),
+        crate::cardmem::budget_bytes(),
+        crate::console::current() == crate::console::Console::SeriesX,
+        crate::dlss::is_native() || crate::dlss::is_passthrough(),
+    )?;
+    Ok((generator, most))
 }
 
 /// Asks for `count` frames generated to each of the title's (0: off), from
@@ -306,8 +408,8 @@ pub fn status() -> String {
     };
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
-    if !crate::dlss::active_upscaler() {
-        return "Needs a temporal upscaler (DLSS, FSR, or XeSS) active.".to_owned();
+    if !crate::dlss::fg_inputs_supplied() {
+        return "Needs an active upscaler (DLSS, FSR, XeSS) or Series X 1:1 Native Passthrough.".to_owned();
     }
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
@@ -341,6 +443,17 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    if !crate::dlss::fg_inputs_supplied()
+        || passthrough_fg_vram_ok(
+            crate::cardmem::output_size(),
+            crate::cardmem::budget_bytes(),
+            crate::console::current() == crate::console::Console::SeriesX,
+            crate::dlss::is_native() || crate::dlss::is_passthrough(),
+        )
+        .is_err()
+    {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
         _ => (generator, 0),
@@ -529,6 +642,10 @@ enum CopySlot {
 }
 
 fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> {
+    copy_slot_with_limit(pool, COPY_SLOTS, fits)
+}
+
+fn copy_slot_with_limit<T>(pool: &[Arc<T>], limit: usize, fits: impl Fn(&T) -> bool) -> Option<CopySlot> {
     let mut idle = None;
     for (index, copies) in pool.iter().enumerate() {
         if Arc::strong_count(copies) == 1 {
@@ -538,7 +655,7 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> 
             idle = Some(index);
         }
     }
-    idle.map(CopySlot::Replace).or_else(|| (pool.len() < COPY_SLOTS).then_some(CopySlot::New))
+    idle.map(CopySlot::Replace).or_else(|| (pool.len() < limit).then_some(CopySlot::New))
 }
 
 /// Inputs by title list until submission, or `None` for a dispatch whose
@@ -612,7 +729,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     };
     let made_for = [like(depth_desc), like(vectors_desc)];
     let mut pool = held(&COPIES);
-    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
+    let limit = copy_slot_limit_for(crate::cardmem::budget_bytes());
+    let replace = match copy_slot_with_limit(&pool, limit, |copies| copies.made_for == made_for)? {
         CopySlot::Reuse(index) => return Some(pool[index].clone()),
         CopySlot::Replace(index) => Some(index),
         CopySlot::New => None,
@@ -640,37 +758,58 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 && !crate::xefg::presents() {
+    if !active() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let (Some((depth_copy, _)), Some((vec_copy, _))) =
+        (crate::resource::host_side(d.depth), crate::resource::host_side(d.vectors))
+    else {
         pending_input(title_list, None);
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else {
+    let Some(copies) = input_copies(&depth_copy.texture, &vec_copy.texture) else {
         pending_input(title_list, None);
         return;
     };
-    const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    let mut enter = Vec::new();
+    let mut exit = Vec::new();
+    let mut push_src = |tex: &Arc<crate::resource::HostTexture>, fallback: u32| {
+        let [mips, slices, planes] = tex.shape();
+        let total = mips.saturating_mul(slices).saturating_mul(planes).max(1);
+        for sub in 0..total {
+            let layout = match list.layout_of_now(tex, sub) {
+                None | Some(crate::barriers::LAYOUT_UNDEFINED) => fallback,
+                Some(l) => l,
+            };
+            if crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE) {
+                continue;
+            }
+            let range = if total == 1 { [u32::MAX, 0, 0, 0, 0, 0] } else { [sub, 0, 0, 0, 0, 0] };
+            let [to, back] = crate::barriers::around(&tex.texture, range, layout, crate::barriers::ACCESS_COPY_SOURCE);
+            enter.push(to);
+            exit.push(back);
+        }
+    };
+    push_src(&depth_copy, crate::barriers::LAYOUT_DEPTH_STENCIL_READ);
+    push_src(&vec_copy, crate::barriers::LAYOUT_GENERIC_READ);
+
+    crate::barriers::record_textures(&list.list, &enter);
+    // SAFETY: an open host list; title textures bracketed to COPY_SOURCE via Enhanced barriers (`C1`);
+    // our committed copies bracketed between `INPUT_REST` and `COPY_DEST`.
     unsafe {
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
+        list.list.CopyResource(&copies.depth, &depth_copy.texture);
+        list.list.CopyResource(&copies.vectors, &vec_copy.texture);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
     }
+    crate::barriers::record_textures(&list.list, &exit);
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
@@ -929,8 +1068,11 @@ struct Presenting {
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
-    /// Things lists of ours name, each until our fence passes its value.
-    retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// Things lists of ours name, each until our fence (and optional SL input fence) passes its value (`#6189`).
+    retiring: Vec<(u64, Option<(usize, u64)>, Box<dyn std::any::Any + Send>)>,
+    /// Reusable `#1520` scratch vectors for UI plane Enhanced barrier bracketing.
+    ui_enter: Vec<crate::barriers::Texture>,
+    ui_exit: Vec<crate::barriers::Texture>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
@@ -969,6 +1111,8 @@ impl Presenting {
             feature: None,
             refused: None,
             retiring: Vec::new(),
+            ui_enter: Vec::new(),
+            ui_exit: Vec::new(),
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
@@ -979,10 +1123,36 @@ impl Presenting {
         })
     }
 
-    fn reap(&mut self) -> u64 {
+    fn take_reaped(&mut self) -> (u64, Vec<Box<dyn std::any::Any + Send>>) {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        let defer = env_defer_retire();
+        let mut keep = Vec::with_capacity(self.retiring.len());
+        let mut dead = Vec::new();
+        for (value, sl_fence, thing) in self.retiring.drain(..) {
+            let sl_done = !defer
+                || sl_fence.is_none_or(|(raw, sl_val)| {
+                    if raw == 0 || sl_val == 0 {
+                        return true;
+                    }
+                    let ptr = raw as *mut std::ffi::c_void;
+                    // SAFETY: borrowed non-null Streamline fence pointer queried under active session.
+                    unsafe { windows::Win32::Graphics::Direct3D12::ID3D12Fence::from_raw_borrowed(&ptr) }
+                        .is_none_or(|f| unsafe { f.GetCompletedValue() } >= sl_val)
+                });
+            if value <= finished && sl_done {
+                dead.push(thing);
+            } else {
+                keep.push((value, sl_fence, thing));
+            }
+        }
+        self.retiring = keep;
+        (finished, dead)
+    }
+
+    fn reap(&mut self) -> u64 {
+        let (finished, dead) = self.take_reaped();
+        drop(dead);
         finished
     }
 
@@ -1041,9 +1211,14 @@ impl Presenting {
         true
     }
 
+    /// Keeps `thing` until our fence (and optional SL inputs fence) completes (`#6189`).
+    fn retire_with_sl(&mut self, sl_fence: Option<(usize, u64)>, thing: Box<dyn std::any::Any + Send>) {
+        self.retiring.push((self.sent, sl_fence, thing));
+    }
+
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, thing));
+        self.retire_with_sl(None, thing);
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -1354,9 +1529,14 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
+    crate::cardmem::tick_upscaler_hold();
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
+    }
+    if NEEDS_RESET_RELEASE.swap(false, Acquire) && SL_EACH.load(Relaxed) != 0 {
+        crate::streamline::inhibit_stepped_down(10);
+        release_streamline_fg();
     }
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
@@ -1599,33 +1779,82 @@ pub(crate) fn present(
 /// as last given to it (0: off); the camera of the last frame given to
 /// DLSS-G; our lists (and the HUD-less picture) for the tags, which are not
 /// shown by us and start no pacer.
+static RELEASING: AtomicBool = AtomicBool::new(false);
+static NEEDS_RESET_RELEASE: AtomicBool = AtomicBool::new(false);
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 static SL_STRETCHED: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+static SL_UI: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
+
+fn run_release_sequence(
+    step1_quiesce: impl FnOnce(),
+    step2_drain: impl FnOnce(),
+    step3_drop_off_lock: impl FnOnce(),
+    step4_done: impl FnOnce(),
+) {
+    step1_quiesce();
+    step2_drain();
+    step3_drop_off_lock();
+    step4_done();
+}
+
+/// Two-sided off-lock DLSS-G teardown (`C2`): stops tagging -> drains GPU + Streamline
+/// fences -> turns DLSS-G off (`count.max(1)`) -> drains again -> drops scratch resources off-lock.
+pub(crate) fn release_streamline_fg() {
+    run_release_sequence(
+        || {
+            RELEASING.store(true, Release);
+            SL_EACH.store(0, Relaxed);
+            GENERATED_EACH.store(0, Relaxed);
+            RUNNING.store(0, Relaxed);
+            forget_inputs();
+            *held(&SL_EARLIER) = None;
+        },
+        || {
+            crate::host::settle_now(crate::host::WHY_SYNC);
+            crate::streamline::dlssg_release();
+            let sl_wait = held(&SL_SIDE).as_ref().map(|p| (p.fence.clone(), p.sent));
+            if let Some((fence, sent)) = sl_wait {
+                let until = Instant::now() + Duration::from_secs(2);
+                // SAFETY: live fence cloned under lock, waited off-lock.
+                while unsafe { fence.GetCompletedValue() } < sent && Instant::now() < until {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+            let _ = crate::streamline::wait_inputs_fence(Duration::from_secs(2));
+            crate::host::settle_now(crate::host::WHY_SYNC);
+        },
+        || {
+            let dead_retired = held(&SL_SIDE)
+                .as_mut()
+                .map(|p| std::mem::take(&mut p.retiring))
+                .unwrap_or_default();
+            let dead_stretched = held(&SL_STRETCHED).take();
+            let dead_ui = held(&SL_UI).take();
+            let dead_copies = std::mem::take(&mut *held(&COPIES));
+            drop((dead_retired, dead_stretched, dead_ui, dead_copies));
+        },
+        || {
+            RELEASING.store(false, Release);
+        },
+    );
+}
 
 /// Streamline's frame generation off, draining in-flight GPU work before
 /// releasing its internal allocations and stretched HUD-less target.
 fn streamline_off() {
-    crate::host::settle_now(crate::host::WHY_SYNC);
-    crate::streamline::dlssg_release();
-    SL_EACH.store(0, Relaxed);
-    GENERATED_EACH.store(0, Relaxed);
-    RUNNING.store(0, Relaxed);
-    if let Some(side) = held(&SL_SIDE).as_mut() {
-        side.reap();
-    }
-    *held(&SL_STRETCHED) = None;
-    forget_inputs();
-    *held(&SL_EARLIER) = None;
+    release_streamline_fg();
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
-/// The HUD-less picture for Streamline where the title's picture is
-/// stretched to the window: a render target of the window's size and
-/// format, in [`PICTURE_REST`] between uses, made again when either changes.
-fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    let mut made = held(&SL_STRETCHED);
+fn cached_sl_rt(
+    slot: &Mutex<Option<(ID3D12Resource, [u32; 2], i32)>>,
+    side: &mut Presenting,
+    window: [u32; 2],
+    format: DXGI_FORMAT,
+) -> Option<ID3D12Resource> {
+    let mut made = held(slot);
     if let Some((t, w, f)) = made.as_ref()
         && *w == window
         && *f == format.0
@@ -1644,11 +1873,21 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
         ..Default::default()
     };
     let t = texture(&desc, PICTURE_REST)?;
-    // The one made before may still be read by lists in flight.
     if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
         side.retire(Box::new(old));
     }
     Some(t)
+}
+
+/// The HUD-less picture for Streamline where the title's picture is
+/// stretched to the window: a render target of the window's size and
+/// format, in [`PICTURE_REST`] between uses, made again when either changes.
+fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    cached_sl_rt(&SL_STRETCHED, side, window, format)
+}
+
+fn sl_ui(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    cached_sl_rt(&SL_UI, side, window, format)
 }
 
 /// The title presents a frame with DLSS chosen, `count` frames to be
@@ -1662,7 +1901,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -1673,6 +1912,9 @@ fn streamline_frame(
     if count != SL_EACH.load(Relaxed) {
         if count == 0 {
             streamline_off();
+            return false;
+        }
+        if crate::dlss::live_reset_pending() {
             return false;
         }
         SL_EACH.store(count, Relaxed);
@@ -1692,18 +1934,18 @@ fn streamline_frame(
     let inputs = held(&SUBMITTED).take();
     let frame = crate::reflex::presenting_frame();
     let mut earlier = held(&SL_EARLIER);
-    let mut side = held(&SL_SIDE);
-    if let Some(p) = side.as_mut() {
-        p.reap();
+    {
+        let dead = held(&SL_SIDE).as_mut().map(Presenting::take_reaped).map(|(_, d)| d).unwrap_or_default();
+        drop(dead);
     }
     let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
         *earlier = None;
-        crate::streamline::dlssg(false, count);
+        crate::streamline::dlssg(false, count, crate::streamline::DlssgFormats::default());
         clear_pending_inputs();
         false
     };
-    if plain {
+    if plain || crate::dlss::live_reset_pending() {
         return off(&mut earlier, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };
@@ -1768,10 +2010,20 @@ fn streamline_frame(
     if !crate::streamline::set_constants(frame, &constants) {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
+    let mut side = held(&SL_SIDE);
     if side.is_none() {
         *side = Presenting::new(host, swap_chain, (window, format));
     }
     let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()]) };
+    if focus_regained {
+        let _ = crate::hdr::refresh_output_hdr(swap_chain);
+        crate::streamline::inhibit_stepped_down(10);
+    }
+    let hdr = crate::hdr::hdr_active();
+    let (_, ui_fmt) = ui_recomp_formats(hdr);
+    let budget = crate::cardmem::budget_bytes();
+    let want_ui = !over.is_empty() && ui_recomp_allowed(window, hdr, budget);
+    let ui_res = if want_ui { sl_ui(p, window, ui_fmt) } else { None };
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
@@ -1783,6 +2035,10 @@ fn streamline_frame(
     };
     let stretch = size != window;
     let mut tagged = false;
+    let mut ui_enter = std::mem::take(&mut p.ui_enter);
+    let mut ui_exit = std::mem::take(&mut p.ui_exit);
+    ui_enter.clear();
+    ui_exit.clear();
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
@@ -1805,6 +2061,21 @@ fn streamline_frame(
                     crate::barriers::record_textures(list, &unread);
                 }
             }
+            if let Some(ui_tex) = &ui_res {
+                let mut ui_planes: smallvec::SmallVec<[(&ID3D12Resource, DXGI_FORMAT); 8]> =
+                    smallvec::SmallVec::with_capacity(over.len());
+                for &(plane_tex, viewed_fmt) in over {
+                    let (there, back) = crate::barriers::bracket(plane_tex, crate::barriers::ACCESS_SHADER_RESOURCE);
+                    ui_enter.extend(there);
+                    ui_exit.extend(back);
+                    ui_planes.push((&plane_tex.texture, viewed_fmt));
+                }
+                crate::barriers::record_textures(list, &ui_enter);
+                list.ResourceBarrier(&[transition(ui_tex, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                let _ = crate::planes::record_ui_recomp(host, list, ui_tex, window, ui_fmt, &ui_planes, hdr);
+                list.ResourceBarrier(&[transition(ui_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                crate::barriers::record_textures(list, &ui_exit);
+            }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         tagged = crate::streamline::tag(
@@ -1825,14 +2096,28 @@ fn streamline_frame(
                 state: PICTURE_REST.0 as u32,
                 extent: extent(window[0], window[1]),
             }),
+            ui_res.as_ref().map(|ui_tex| crate::streamline::Tag {
+                texture: ui_tex,
+                state: PICTURE_REST.0 as u32,
+                extent: extent(window[0], window[1]),
+            }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.ui_enter = ui_enter;
+    p.ui_exit = ui_exit;
+    let sl_fence = crate::streamline::latest_inputs_fence();
+    p.retire_with_sl(sl_fence, Box::new((hudless.clone(), ui_res.clone(), inputs.copies.clone())));
+    drop(side);
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
     static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
     const POST_REARM_GRACE: u32 = 5;
+    let fmts = crate::streamline::DlssgFormats {
+        hudless: if hudless.is_some() { format.0 as u32 } else { 0 },
+        ui: if ui_res.is_some() { ui_fmt.0 as u32 } else { 0 },
+        ui_recomp: ui_res.is_some(),
+    };
     let active_count = if focus_regained {
         REARM_GRACE.store(POST_REARM_GRACE, Relaxed);
         let res = crate::streamline::dlssg_rearm(count);
@@ -1842,7 +2127,7 @@ fn streamline_frame(
         );
         res
     } else {
-        crate::streamline::dlssg(true, count)
+        crate::streamline::dlssg(true, count, fmts)
     };
     let Some(active_count) = active_count else {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
@@ -1886,6 +2171,18 @@ fn streamline_frame(
                  2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 GetCurrentBackBufferIndex not called)"
             );
         }
+        static NONZERO_STATUS_PRESENTS: AtomicU32 = AtomicU32::new(0);
+        if focused && status != 0 {
+            if NONZERO_STATUS_PRESENTS.fetch_add(1, Relaxed) + 1 == 120 {
+                tracing::warn!(
+                    status = format_args!("{status:#x}"),
+                    "DLSS frame generation: non-zero DLSSGStatus persisted for 120 focused presents; \
+                     if running Blackwell (RTX 50) driver 617.x, try setting LARP_SL_BUFFERS=3"
+                );
+            }
+        } else if status == 0 {
+            NONZERO_STATUS_PRESENTS.store(0, Relaxed);
+        }
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         let mut last = held(&LAST);
         if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
@@ -1924,7 +2221,7 @@ fn streamline_frame(
             STUCK.store(0, Relaxed);
             let tries = TRIES.fetch_add(1, Relaxed) + 1;
             *held(&LAST_RETRY) = Some(Instant::now());
-            let _ = crate::streamline::dlssg(false, count);
+            let _ = crate::streamline::dlssg(false, count, crate::streamline::DlssgFormats::default());
             tracing::warn!(
                 presents = SL_STUCK_AFTER,
                 tries,
@@ -1970,11 +2267,7 @@ pub(crate) fn before_resize() {
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
-        crate::streamline::resizing();
-        *held(&SL_EARLIER) = None;
-        if let Some(p) = held(&SL_SIDE).as_ref() {
-            p.wait();
-        }
+        release_streamline_fg();
     }
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
@@ -2070,5 +2363,48 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn dlssg_release_4step_order_and_nonzero_count() {
+        let order = std::cell::RefCell::new(Vec::new());
+        super::run_release_sequence(
+            || order.borrow_mut().push("SL_EACH=0"),
+            || order.borrow_mut().push("settle_and_reap"),
+            || order.borrow_mut().push("drop_scratch_off_lock"),
+            || order.borrow_mut().push("RELEASING=0"),
+        );
+        assert_eq!(
+            *order.borrow(),
+            ["SL_EACH=0", "settle_and_reap", "drop_scratch_off_lock", "RELEASING=0"]
+        );
+    }
+
+    #[test]
+    fn ui_recomp_format_parity_sdr_vs_hdr10() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
+        assert_eq!(super::ui_recomp_formats(false), (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM));
+        let (hud_hdr, ui_hdr) = super::ui_recomp_formats(true);
+        assert_eq!((hud_hdr, ui_hdr), (DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert_ne!(ui_hdr, DXGI_FORMAT_R10G10B10A2_UNORM);
+    }
+
+    #[test]
+    fn tight_vram_c7_guards_and_copy_slots() {
+        assert_eq!(super::copy_slot_limit_for(7373 << 20), 4);
+        assert_eq!(super::copy_slot_limit_for(12 << 30), COPY_SLOTS);
+        assert!(super::ui_recomp_allowed([1920, 1080], false, 7373 << 20));
+        assert!(!super::ui_recomp_allowed([1920, 1080], true, 7373 << 20));
+        assert!(!super::ui_recomp_allowed([2560, 1440], false, 7373 << 20));
+        assert!(super::ui_recomp_allowed([2560, 1440], true, 12 << 30));
+
+        // 8 GB VRAM matrix: blocks >1080p and Series X native/passthrough, allows Series X 1080p Quality & Series S 1080p.
+        assert!(super::passthrough_fg_vram_ok([3840, 2160], 8 << 30, true, true).is_err());
+        assert!(super::passthrough_fg_vram_ok([1920, 1080], 8 << 30, true, true).is_err());
+        assert!(super::passthrough_fg_vram_ok([1920, 1080], 8 << 30, true, false).is_ok());
+        assert!(super::passthrough_fg_vram_ok([1920, 1080], 8 << 30, false, false).is_ok());
+        assert!(super::passthrough_fg_vram_ok([3840, 2160], 12 << 30, true, true).is_ok());
     }
 }

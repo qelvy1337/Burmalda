@@ -236,6 +236,41 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     }
 }
 
+/// Re-queries `GetContainingOutput()` / `IDXGIOutput6::GetDesc1()` (e.g. on Alt-Tab focus
+/// regain) and syncs swap-chain color space & `HDR_ACTIVE` before DLSS-G re-arm (`C9`).
+pub(crate) fn refresh_output_hdr(swap_chain: &IDXGISwapChain3) -> bool {
+    if !hdr_enabled() {
+        HDR_ACTIVE.store(false, Ordering::Relaxed);
+        return false;
+    }
+    // SAFETY: live swap chain COM interface.
+    let Ok(sc_desc) = (unsafe { swap_chain.GetDesc1() }) else {
+        return hdr_active();
+    };
+    let fmt_10bit = sc_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    // SAFETY: read-only output color space query.
+    let out_hdr = unsafe {
+        swap_chain
+            .GetContainingOutput()
+            .ok()
+            .and_then(|out| out.cast::<IDXGIOutput6>().ok())
+            .and_then(|o6| o6.GetDesc1().ok())
+            .is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+    };
+    let want = fmt_10bit && out_hdr;
+    if want != hdr_active() {
+        let cs = if want {
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        } else {
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        };
+        // SAFETY: live swap chain COM interface.
+        let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
+        HDR_ACTIVE.store(want && ok, Ordering::Relaxed);
+    }
+    hdr_active()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

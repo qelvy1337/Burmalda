@@ -116,6 +116,7 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 static IS_NATIVE: AtomicBool = AtomicBool::new(false);
+static FORCE_NEXT_RESET: AtomicBool = AtomicBool::new(false);
 
 /// Why DLSS, FSR and XeSS, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
@@ -326,6 +327,37 @@ pub(crate) fn on() -> bool {
     active_upscaler()
 }
 
+/// Whether Mode 7 is supplying depth/MV inputs usable by frame generation (temporal upscaler or `PASSTHROUGH`).
+pub(crate) fn fg_inputs_supplied() -> bool {
+    active_upscaler() || is_passthrough()
+}
+
+/// Whether a live F10 upscaler/scale change is awaiting the title's `When::Reset` (`C9`).
+pub(crate) fn live_reset_pending() -> bool {
+    let t = TAKEN.load(Relaxed);
+    t != NOT_TAKEN && asked_for() != t
+}
+
+/// `LARP_DLSS_AUTO_EXPOSURE`: defaults to `false` (`0`) because the title feeds pre-exposed HDR inputs (`U6`).
+fn env_dlss_auto_exposure() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_DLSS_AUTO_EXPOSURE").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
+        )
+    })
+}
+
+/// `LARP_DLSS_TILE_ALIGN`: width alignment for scaled upscaler tiers (`b4193766`, default `32`, `16` revert).
+fn tile_align() -> i32 {
+    static ALIGN: OnceLock<i32> = OnceLock::new();
+    *ALIGN.get_or_init(|| match std::env::var("LARP_DLSS_TILE_ALIGN").ok().as_deref().map(str::trim) {
+        Some("16") => 16,
+        _ => 32,
+    })
+}
+
 /// Whether exact native output resolution is active for upscaler rendering.
 pub(crate) fn is_native() -> bool {
     IS_NATIVE.load(Relaxed)
@@ -381,6 +413,8 @@ fn two_axis_ratio(render: [u32; 2], output: [u32; 2]) -> f32 {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    crate::regions::bump_reset_epoch();
+    crate::draw::invalidate_all_heap_picks();
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let upscaler = upscaler_of(asked);
@@ -390,12 +424,19 @@ pub fn resetting() {
     IS_NATIVE.store(native, Relaxed);
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        crate::cardmem::hold_upscaler_room(4);
+        FORCE_NEXT_RESET.store(true, std::sync::atomic::Ordering::Release);
+        crate::dlssfg::note_resetting();
+        crate::rr::release_guides();
         crate::host::post_recover_focus();
         tracing::info!(
             upscaler = name(upscaler),
             scale = f32::from_bits(asked as u32),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
+    }
+    if upscaler == OWN {
+        crate::dlssfg::ask(0);
     }
 }
 
@@ -424,11 +465,16 @@ fn render_size_for(upscaler: u32, scale_f32: f32, width: i32, height: i32, exact
         return (width, height);
     }
     let scale = f64::from(scale_f32);
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+    let align_w = tile_align();
+    let rw = {
+        let lines = (f64::from(width) * scale / f64::from(align_w) + 0.5).floor() as i32;
+        lines.min(width / align_w).max(1) * align_w
     };
-    (side(width), side(height))
+    let rh = {
+        let lines = (f64::from(height) * scale / f64::from(GRID) + 0.5).floor() as i32;
+        lines.min(height / GRID).max(1) * GRID
+    };
+    (rw, rh)
 }
 
 /// The render size on the path Mode 7 answers for an output of `width` x
@@ -1634,7 +1680,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
-    let reset = read::<u8>(desc, 0x198) != 0;
+    let reset = read::<u8>(desc, 0x198) != 0 || FORCE_NEXT_RESET.swap(false, std::sync::atomic::Ordering::AcqRel);
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && !ctx.passthrough && ctx.fsr.is_none() && ctx.xess.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1798,7 +1844,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
-        let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        let auto_exposure = env_dlss_auto_exposure() && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
+        let eff_pre_exposure = if !auto_exposure && exposure.is_none() { 1.0 } else { pre_exposure };
         let request = FeatureRequest { render: wanted_render, output: upscale, auto_exposure, packed: None };
         let hdr = ctx.flags & FFX_HDR != 0;
         let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
@@ -1823,7 +1870,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let (result, rr_reset) = {
                     let _held = lock();
                     let rr_reset = feature.needs_reset(dispatch, rr_reset);
-                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
+                    set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, eff_pre_exposure, rr_reset);
                     map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
                     map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                     map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
@@ -1875,7 +1922,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let (result, sr_reset) = {
                 let _held = lock();
                 let sr_reset = feature.needs_reset(dispatch, sr_reset);
-                set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, sr_reset);
+                set_eval_common(&map, color, dlss_out, depth, vectors, exposure, jitter, scale, render, frame_ms, eff_pre_exposure, sr_reset);
                 map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
                 // SAFETY: an open host list, a live feature and its map.
                 let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
@@ -2076,7 +2123,7 @@ fn dispatch_passthrough(
         }
         let mut enter = Vec::new();
         let mut exit = Vec::new();
-        let mut push_barriers = |copy: &Arc<crate::resource::HostTexture>, fallback_layout: u32, access: u32| {
+        let mut push_barriers = |copy: &Arc<crate::resource::HostTexture>, is_color: bool, fallback_layout: u32, access: u32| {
             let [mips, slices, planes] = copy.shape();
             let total = if tier1 {
                 mips.saturating_mul(slices).saturating_mul(planes).max(1)
@@ -2084,7 +2131,15 @@ fn dispatch_passthrough(
                 1
             };
             for sub in 0..total {
-                let layout = list.layout_of_now(copy, sub).unwrap_or(fallback_layout);
+                let raw_layout = list.layout_of_now(copy, sub);
+                let layout = if is_color {
+                    match raw_layout {
+                        None | Some(crate::barriers::LAYOUT_UNDEFINED) => crate::barriers::LAYOUT_GENERIC_READ,
+                        Some(l) => l,
+                    }
+                } else {
+                    raw_layout.unwrap_or(fallback_layout)
+                };
                 if crate::barriers::holds(layout, access) {
                     continue;
                 }
@@ -2093,18 +2148,38 @@ fn dispatch_passthrough(
                 } else {
                     [sub, 0, 0, 0, 0, 0]
                 };
-                let [to, mut back] = crate::barriers::around(&copy.texture, range, layout, access);
-                if layout == crate::barriers::LAYOUT_UNDEFINED {
-                    back.sync[1] = crate::barriers::SYNC_ALL;
-                    back.access[1] = crate::barriers::ACCESS_COMMON;
-                    back.layout[1] = fallback_layout;
+                let [to, back] = if !is_color && layout == crate::barriers::LAYOUT_UNDEFINED {
+                    let res = windows::core::Interface::as_raw(&copy.texture);
+                    [
+                        crate::barriers::Texture {
+                            sync: [crate::barriers::SYNC_NONE, crate::barriers::SYNC_COPY],
+                            access: [crate::barriers::ACCESS_NO_ACCESS, crate::barriers::ACCESS_COPY_DEST],
+                            layout: [crate::barriers::LAYOUT_UNDEFINED, crate::barriers::LAYOUT_COPY_DEST],
+                            resource: res,
+                            sub: range,
+                            flags: 0,
+                        },
+                        crate::barriers::Texture {
+                            sync: [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                            access: [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+                            layout: [crate::barriers::LAYOUT_COPY_DEST, fallback_layout],
+                            resource: res,
+                            sub: range,
+                            flags: 0,
+                        },
+                    ]
+                } else {
+                    crate::barriers::around(&copy.texture, range, layout, access)
+                };
+                if !is_color && layout == crate::barriers::LAYOUT_UNDEFINED {
+                    list.stated(copy, range, fallback_layout, true);
                 }
                 enter.push(to);
                 exit.push(back);
             }
         };
-        push_barriers(&color_copy, crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_SOURCE);
-        push_barriers(&out_copy, crate::barriers::LAYOUT_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_DEST);
+        push_barriers(&color_copy, true, crate::barriers::LAYOUT_GENERIC_READ, crate::barriers::ACCESS_COPY_SOURCE);
+        push_barriers(&out_copy, false, crate::barriers::LAYOUT_UNORDERED_ACCESS, crate::barriers::ACCESS_COPY_DEST);
 
         crate::cardzones::own(list, "layer: Passthrough 1:1 Native");
         list.note_gpu_work();
@@ -2139,7 +2214,7 @@ fn dispatch_passthrough(
         }
         crate::barriers::record_textures(&list.list, &exit);
         crate::texture::host_written(title_out);
-        if crate::dlssfg::generated_each() > 0 {
+        if crate::dlssfg::active() {
             crate::dlssfg::dispatched(
                 list,
                 title_list,
@@ -2149,7 +2224,7 @@ fn dispatch_passthrough(
                     render,
                     upscale,
                     vectors_scale: scale,
-                    jitter,
+                    jitter: [0.0, 0.0],
                     reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
@@ -2377,5 +2452,17 @@ mod tests {
                 assert_eq!(perf_quality([width as u32, width as u32], [output as u32, output as u32]), expected, "{output} at {scale}");
             }
         }
+    }
+
+    #[test]
+    fn passthrough_exact_8px_and_scaled_reflection_tile_align() {
+        assert_eq!(render_size_for(PASSTHROUGH, 0.5, 1920, 1080, true), (1920, 1080));
+        assert_eq!(render_size_for(PASSTHROUGH, 0.5, 3440, 1440, true), (3440, 1440));
+        assert_eq!(render_size_for(DLSS, NATIVE, 1920, 1080, true), (1920, 1080));
+        let (rw, rh) = render_size_for(DLSS, 0.77, 2560, 1440, true);
+        assert_eq!(rw % 32, 0, "scaled width {rw} must align to 32 px");
+        assert_ne!(rw, 1968);
+        assert_eq!(rh % GRID, 0);
+        assert!(!super::env_dlss_auto_exposure());
     }
 }

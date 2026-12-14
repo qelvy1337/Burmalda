@@ -211,8 +211,27 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
+/// Clamps negative console sampler bias in 1:1 native / passthrough mode and attenuates
+/// negative bias linearly under `<= 13 GiB` VRAM pressure (`C4`).
+pub(crate) fn clamp_console_bias(bias: f32, passthrough_or_native: bool, pressure: f32) -> f32 {
+    if !bias.is_finite() {
+        return 0.0;
+    }
+    if bias < 0.0 && passthrough_or_native {
+        return 0.0;
+    }
+    if bias < 0.0 && pressure > 0.0 {
+        return (bias * (1.0 - pressure.clamp(0.0, 1.0))).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    }
+    bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(crate::sampler::console(words))
+    let mut desc = crate::sampler::console(words);
+    let native_or_pt = crate::dlss::is_passthrough() || crate::dlss::is_native();
+    let pressure = crate::cardmem::vram_pressure_ratio();
+    desc.MipLODBias = clamp_console_bias(desc.MipLODBias, native_or_pt, pressure);
+    adjust(desc)
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
@@ -391,5 +410,21 @@ mod tests {
         assert_eq!(render_ratio(), Some(0.5));
         set_scale(None);
         assert_eq!(render_ratio(), None);
+    }
+
+    #[test]
+    fn c4_passthrough_clamp_and_vram_attenuation() {
+        assert_eq!(clamp_console_bias(-1.0, true, 0.0), 0.0);
+        assert_eq!(clamp_console_bias(0.5, true, 0.0), 0.5);
+        assert!((clamp_console_bias(-1.0, false, 0.5) - (-0.5)).abs() < 1e-6);
+        assert_eq!(clamp_console_bias(-1.0, false, 1.0), 0.0);
+        assert_eq!(clamp_console_bias(f32::NAN, false, 0.0), 0.0);
+    }
+
+    #[test]
+    fn static_samplers_unaffected_by_1578() {
+        let static_src = include_str!("pipeline/samplers.rs");
+        assert!(!static_src.contains("adjust_console"));
+        assert!(!static_src.contains("sampler::console"));
     }
 }

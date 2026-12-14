@@ -45,11 +45,15 @@ static BUILD_ID: &str = concat!("BURMALDA-BUILD-ID:", env!("BURMALDA_BUILD_ID"),
 #[command(
     name = "burmalda",
     version,
-    about = "Burmalda — Run an Xbox Series title natively on Windows"
+    about = "Burmalda — Run an Xbox Series title natively on Windows",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
+    /// Apply only the NVIDIA driver profile bit (for single-shot UAC elevation) and exit.
+    #[arg(long = "apply-nvprofile")]
+    apply_nvprofile: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -201,7 +205,15 @@ fn main() -> Result<()> {
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
-    match cli.command {
+    if cli.apply_nvprofile {
+        std::process::exit(larp_hle::nvprofile::command());
+    }
+    let Some(command) = cli.command else {
+        use clap::CommandFactory;
+        let _ = Cli::command().print_help();
+        std::process::exit(2);
+    };
+    match command {
         Command::Inspect {
             file,
             imports,

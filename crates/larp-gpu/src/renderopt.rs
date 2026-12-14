@@ -199,9 +199,24 @@ impl Mirror {
     }
 }
 
-const MOST_OBJECTS: usize = 16_384;
+const MOST_OBJECTS: usize = 2048;
+const LEGACY_MOST_OBJECTS: usize = 16_384;
 const MOST_BYTES: u64 = 64 << 20;
 const SLICE: usize = 256;
+
+fn bounded_reaper() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BOUNDED_REAPER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+pub(crate) fn reaper_counts() -> (usize, u64) {
+    let Ok(b) = BACKLOG.try_lock() else { return (0, 0) };
+    (b.objects, b.bytes)
+}
 
 struct Reaped {
     resource: ID3D12Resource,
@@ -295,9 +310,10 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
         })
         .collect();
     let mut overflow = Vec::new();
+    let max_objects = if bounded_reaper() { MOST_OBJECTS } else { LEGACY_MOST_OBJECTS };
     let mut backlog = lock(&BACKLOG);
     for item in items {
-        if backlog.objects == MOST_OBJECTS || item.bytes > MOST_BYTES - backlog.bytes {
+        if backlog.objects >= max_objects || item.bytes > MOST_BYTES.saturating_sub(backlog.bytes) {
             overflow.push(item);
             continue;
         }

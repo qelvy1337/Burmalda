@@ -306,6 +306,10 @@ impl Sparse {
         &self.resource
     }
 
+    pub(crate) fn width(&self) -> u64 {
+        self.width
+    }
+
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
     /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not

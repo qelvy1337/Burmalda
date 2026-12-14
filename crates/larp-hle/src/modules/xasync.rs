@@ -830,9 +830,25 @@ impl Call {
 
 /// Calls by block address.
 static CALLS: LazyLock<Mutex<HashMap<usize, Arc<Call>>>> = LazyLock::new(Default::default);
+static NEXT_CALL_ID: AtomicUsize = AtomicUsize::new(1);
+
+fn next_call_id() -> usize {
+    loop {
+        let id = NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 
 fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
     lock(&CALLS).get(&(block as usize)).cloned()
+}
+
+/// The block's call-id (`internal[0]`) used to detect zeroed reuse (`#6493`).
+fn block_id(block: *mut AsyncBlock) -> &'static AtomicUsize {
+    // SAFETY: the title's block outlives the call; `internal[0]` is our system area.
+    unsafe { &*std::ptr::addr_of_mut!((*block).internal).cast::<AtomicUsize>() }
 }
 
 /// The block's status and result-size words.
@@ -868,11 +884,34 @@ pub fn XAsyncBegin(
         state: Mutex::default(),
         finished: Condvar::new(),
     });
+    let retired = {
+        let mut calls = lock(&CALLS);
+        if let Some(prev) = calls.get(&(block as usize)).cloned() {
+            let mut prev_state = lock(&prev.state);
+            let can_reuse = prev_state.result.is_some()
+                && !prev_state.taking_result
+                && block_id(block).load(Ordering::Acquire) == 0;
+            if !can_reuse {
+                return E_INVALIDARG;
+            }
+            prev_state.taking_result = true;
+            calls.remove(&(block as usize));
+            drop(prev_state);
+            Some(prev)
+        } else {
+            None
+        }
+    };
+    if let Some(prev) = retired {
+        // Retire uncollected completed call outside locks before starting a new one (#6493).
+        prev.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+    }
     {
         let mut calls = lock(&CALLS);
         let std::collections::hash_map::Entry::Vacant(slot) = calls.entry(block as usize) else {
             return E_INVALIDARG;
         };
+        block_id(block).store(next_call_id(), Ordering::Release);
         let (status, size) = words(block);
         size.store(0, Ordering::Release);
         status.store(E_PENDING as u32 as usize, Ordering::Release);
@@ -1574,5 +1613,48 @@ mod tests {
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn completed_zeroed_block_reuses_and_runs_cleanup() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CLEANUPS: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn payload_provider(op: u32, _data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                CLEANUPS.fetch_add(1, Ordering::Relaxed);
+            }
+            S_OK
+        }
+
+        CLEANUPS.store(0, Ordering::Relaxed);
+        let mut block = Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        assert_eq!(
+            XAsyncBegin(&mut *block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(payload_provider)),
+            S_OK
+        );
+        // Complete with non-zero required_size so it remains in CALLS awaiting XAsyncGetResult.
+        XAsyncComplete(&mut *block, S_OK, 16);
+        // Re-beginning without zeroing internal[0] must still fail with E_INVALIDARG.
+        assert_eq!(
+            XAsyncBegin(&mut *block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(payload_provider)),
+            E_INVALIDARG
+        );
+        assert_eq!(CLEANUPS.load(Ordering::Relaxed), 0);
+
+        // Zeroing the AsyncBlock and re-beginning must retire the old call via OP_CLEANUP and succeed (#6493).
+        block.internal = [0; 4];
+        assert_eq!(
+            XAsyncBegin(&mut *block, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), Some(payload_provider)),
+            S_OK
+        );
+        assert_eq!(CLEANUPS.load(Ordering::Relaxed), 1);
+        XAsyncComplete(&mut *block, S_OK, 0);
+        assert_eq!(CLEANUPS.load(Ordering::Relaxed), 2);
     }
 }

@@ -81,7 +81,7 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
 }
 
 pub(crate) fn active() -> bool {
-    super::ready() || probe_frames().is_some()
+    super::is_active() || probe_frames().is_some()
 }
 
 fn probe_frames() -> Option<u64> {
@@ -213,7 +213,11 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
-    let map = if super::ready() && depth_resource != 0 {
+    let want_probe = probe_frames();
+    if !super::is_active() && want_probe.is_none() {
+        return;
+    }
+    let map = if super::is_active() && depth_resource != 0 {
         super::map().and_then(Result::ok).filter(|map| {
             slots.len() == map.pass.len() && slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
                 if resource == 0 { expected == 0 } else { expected != 0 && (format == 0 || format == expected) }
@@ -222,7 +226,6 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
     } else {
         None
     };
-    let want_probe = probe_frames();
     if map.is_none() && want_probe.is_none() {
         return;
     }

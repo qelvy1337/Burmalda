@@ -1044,6 +1044,11 @@ pub(crate) fn queued_count() -> u64 {
     make::waiting()
 }
 
+/// Wakes any pipeline worker waiting on the `#1557` memory headroom gate.
+pub(crate) fn notify_mem_gate() {
+    make::notify_mem_gate();
+}
+
 /// Synchronously persists the Hot-Set MRU index if dirty (called before shutdown deadline).
 pub fn save_hot_now() {
     hot::save_if_dirty();

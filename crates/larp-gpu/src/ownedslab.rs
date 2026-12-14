@@ -118,9 +118,13 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    fn place(
+        &mut self,
+        size: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> (Option<(H, u64, Placed)>, Option<Now<H>>) {
         if size == 0 || size > LARGEST {
-            return None;
+            return (None, None);
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
@@ -133,17 +137,21 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            return (Some((n.heap.clone(), at, placed)), None);
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
+        // Retire the previous slab outside `SLABS` lock (#6276).
+        let old = self.now.take();
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+            return (None, old);
         }
-        let heap = make()?;
+        let Some(heap) = make() else {
+            return (None, old);
+        };
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
+        let Some((at, end)) = fit(0, bytes) else {
+            return (None, old);
+        };
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -154,7 +162,7 @@ impl<H: Clone> Slabs<H> {
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        (Some((heap, at, placed)), old)
     }
 }
 
@@ -167,10 +175,12 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
+    let (res, old) = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place(size, make);
+    drop(old);
+    res
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -240,14 +250,14 @@ mod tests {
             counts: c,
             now: None,
         };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        let a = slabs.place(1, || Some(1)).0.unwrap();
+        let b = slabs.place(ALIGN + 1, || unreachable!()).0.unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(slabs.place(LARGEST + 1, || unreachable!()).0.is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
@@ -272,7 +282,7 @@ mod tests {
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match slabs.place(ALIGN, || Some(n)).0 {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {

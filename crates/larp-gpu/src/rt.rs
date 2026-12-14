@@ -106,8 +106,16 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
-use crate::host::{HostList, host, transition};
+use crate::barriers::{
+    self, ACCESS_COMMON, ACCESS_COPY_SOURCE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE,
+    ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Buffer, Global, SYNC_ALL, SYNC_BUILD_RTAS,
+    SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_EMIT_POSTBUILD_RTAS,
+};
+use crate::host::{HostList, host};
 use crate::sparse::{Class, Span, Sparse};
+
+/// Maximum batched RTAS build/rehydrate entries accepted per title call.
+const MAX_BATCH_BUILDS: u32 = 65_536;
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
@@ -1792,7 +1800,7 @@ pub(crate) fn freed(at: u64) -> bool {
 /// reserved buffer and `dest`'s offset in it. `None`: in no block of ours. Calls the arena's
 /// entries, which take a lock of the title's: with no lock of the layer held.
 #[allow(clippy::type_complexity)]
-fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>)> {
+fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, u64, u64, Option<(Arc<Sparse>, u64)>)> {
     let in_arena = crate::bvh::in_arena(dest);
     let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
     let mut b = blocks();
@@ -1808,12 +1816,32 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
     } else {
         0
     };
-    Some((block.resource.clone(), range, block.sparse.clone().map(|s| (s, dest - base))))
+    Some((
+        block.resource.clone(),
+        base,
+        block.width,
+        range,
+        block.sparse.clone().map(|s| (s, dest - base)),
+    ))
 }
 
 enum Placement {
-    Block(ID3D12Resource, Option<Arc<Span>>),
+    Block(ID3D12Resource, Option<Arc<Span>>, u64),
     Slab,
+}
+
+fn check_as_dest_bounds(dest: u64, base: u64, block_width: u64, range: u64, need: u64) -> bool {
+    if !dest.is_multiple_of(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64)
+        || need == 0
+        || range == 0
+        || need > range
+    {
+        return false;
+    }
+    let Some(offset) = dest.checked_sub(base) else {
+        return false;
+    };
+    offset.checked_add(need).is_some_and(|end| end <= block_width)
 }
 
 fn needs_blas_slab(top: bool, range: u64, need: u64) -> bool {
@@ -1842,17 +1870,18 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
         None
     };
     match range_at(dest) {
-        None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
+        None | Some((_, _, _, 0, _)) => refuse(Some(C_UNPLACED)),
         // TLAS instance translation already maps every BLAS name to its host GPU address.
         // Keep the title's valid allocation as the name and store oversized BLAS bytes in a slab.
-        Some((_, range, _)) if needs_blas_slab(top, range, need) => Some(Placement::Slab),
-        Some((_, range, _)) if need > range => {
+        Some((_, _, _, range, _)) if needs_blas_slab(top, range, need) => Some(Placement::Slab),
+        Some((_, base, block_width, range, _)) if !check_as_dest_bounds(dest, base, block_width, range, need) => {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(
                     at = format_args!("{dest:#x}"),
                     host = need,
                     range,
+                    block_width,
                     what,
                     "host ray tracing: a structure's host size is larger than the range the title gave it; refused \
                      (the first 8 are said)"
@@ -1860,11 +1889,19 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some(Placement::Block(block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some(Placement::Block(block, Some(Arc::new(span)))),
-            None => refuse(None),
-        },
+        Some((block, base, block_width, range, None)) => {
+            let limit = range.min(block_width.saturating_sub(dest - base));
+            Some(Placement::Block(block, None, limit))
+        }
+        Some((block, _, _, range, Some((sparse, at)))) => {
+            if at.checked_add(need).is_none_or(|end| end > sparse.width()) {
+                return refuse(Some(C_LARGER));
+            }
+            match sparse.span(at, need) {
+                Some(span) => Some(Placement::Block(block, Some(Arc::new(span)), range.min(need))),
+                None => refuse(None),
+            }
+        }
     }
 }
 
@@ -2263,6 +2300,8 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
+    /// Destination capacity limit (bytes) for both whole and sparse block placements (`#6369`).
+    dest_limit: Option<u64>,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2287,7 +2326,7 @@ struct Job {
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
-    let count = u64::from(count.min(4096));
+    let count = u64::from(count.min(MAX_BATCH_BUILDS));
     if off() {
         ready();
         answer_off(list, count, descs as u64);
@@ -2322,9 +2361,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
-            if let Placement::Block(block, span) = placement {
+            if let Placement::Block(block, span, limit) = placement {
                 job.block = Some(block);
                 job.span = span.map(|s| (s, need));
+                job.dest_limit = Some(limit);
             }
             job.scratch = Some(scratch);
             jobs.push(job);
@@ -2467,7 +2507,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let _ = cpu;
     let mut jobs = Vec::new();
     // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
+    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(MAX_BATCH_BUILDS)))
         .filter_map(|i| {
             let d = descs as u64 + i * 48;
             read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
@@ -2549,7 +2589,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let (resource, gpu, span, lease) = match placement {
-        Placement::Block(block, span) => (block, dest, span, None),
+        Placement::Block(block, span, _) => (block, dest, span, None),
         Placement::Slab => {
             let Some(lease) = Lease::take(size).map(Arc::new) else {
                 map().as_mut().and_then(|m| gone(m, dest));
@@ -2617,24 +2657,58 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
-        // Scoped UAV barriers for CopyRaytracingAccelerationStructure + optional pool copy
-        // so unrelated graphics/compute UAVs are not serialized across the GPU.
-        let mut copy_barriers = Vec::with_capacity(3);
-        copy_barriers.push(pool_uav_barrier(&from_resource));
+        // Enhanced buffer barriers for CopyRaytracingAccelerationStructure + optional pool copy
+        // so async compute lists sanitize cleanly without legacy ResourceBarrier stalls.
+        let mut before_copy = Vec::with_capacity(2);
+        before_copy.push(Buffer {
+            sync: [SYNC_ALL, SYNC_COPY_RTAS],
+            access: [ACCESS_COMMON, ACCESS_RTAS_READ],
+            resource: from_resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        });
         if resource.as_raw() != from_resource.as_raw() {
-            copy_barriers.push(pool_uav_barrier(&resource));
+            before_copy.push(Buffer {
+                sync: [SYNC_ALL, SYNC_COPY_RTAS],
+                access: [ACCESS_COMMON, ACCESS_RTAS_WRITE],
+                resource: resource.as_raw(),
+                offset: 0,
+                size: u64::MAX,
+            });
         }
-        if from_range.is_some() && range.is_some() {
-            copy_barriers.push(pool_uav_barrier(&ready.copies._pool));
-        }
-        // SAFETY: an open list; both structures live while the list holds them.
         l.note_rt_write();
-        unsafe {
-            l4.ResourceBarrier(&copy_barriers);
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+        barriers::record_buffers(l, &before_copy);
+        // SAFETY: an open list; both structures live while the list holds them.
+        unsafe { l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how) };
+        let mut after_copy = Vec::with_capacity(3);
+        after_copy.push(Buffer {
+            sync: [SYNC_COPY_RTAS, SYNC_ALL],
+            access: [ACCESS_RTAS_READ, ACCESS_COMMON],
+            resource: from_resource.as_raw(),
+            offset: 0,
+            size: u64::MAX,
+        });
+        if resource.as_raw() != from_resource.as_raw() {
+            after_copy.push(Buffer {
+                sync: [SYNC_COPY_RTAS, SYNC_ALL],
+                access: [ACCESS_RTAS_WRITE, ACCESS_COMMON],
+                resource: resource.as_raw(),
+                offset: 0,
+                size: u64::MAX,
+            });
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
+            barriers::record_buffers(
+                l,
+                &[Buffer {
+                    sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                    resource: copies._pool.as_raw(),
+                    offset: 0,
+                    size: u64::MAX,
+                }],
+            );
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
@@ -2649,9 +2723,15 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             l.hold(Box::new([f.clone(), r.clone()]));
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
+            after_copy.push(Buffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+                resource: copies._pool.as_raw(),
+                offset: 0,
+                size: u64::MAX,
+            });
         }
-        // SAFETY: an open list; destination AS (and pool copy if run) finish before later reads.
-        unsafe { l4.ResourceBarrier(&copy_barriers) };
+        barriers::record_buffers(l, &after_copy);
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -2723,6 +2803,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         span: None,
+        dest_limit: None,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3107,6 +3188,36 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
+fn transform_floats_finite(words: &[u32; 12]) -> bool {
+    words.iter().all(|&bits| f32::from_bits(bits).is_finite())
+}
+
+fn validate_geom_cpu_meta(
+    vertices: u32,
+    stride: u64,
+    vertex_format: u32,
+    indices: u32,
+    index_format: u32,
+) -> Result<(), Refusal> {
+    if vertices > 0 {
+        let _ = u64::from(vertices - 1)
+            .checked_mul(stride)
+            .and_then(|b| b.checked_add(vertex_bytes(vertex_format)))
+            .ok_or(Refusal::Alignment)?;
+    }
+    let idx_size = match index_format {
+        0 => 0u64,
+        57 => 2,
+        42 => 4,
+        53 => return Ok(()),
+        _ => return Err(Refusal::IndexFormat),
+    };
+    if idx_size > 0 && u64::from(indices).checked_mul(idx_size).is_none() {
+        return Err(Refusal::Alignment);
+    }
+    Ok(())
+}
+
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
@@ -3123,6 +3234,7 @@ fn geometry(
 > {
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
         describe(g, 0)?;
+    validate_geom_cpu_meta(vertices, stride, vertex_format, indices, index_format)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
@@ -3134,9 +3246,17 @@ fn geometry(
         Ok(gpu)
     };
     // The title's bytes now: it wrote them before the call and does not again while the
-    // record is in use ([`Job::transforms`]).
+    // record is in use ([`Job::transforms`]). Zero WC reads: guest RAM cache only.
     let transform_bytes = if transform != 0 {
-        Some((transform, read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?))
+        let bytes = read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?;
+        if !transform_floats_finite(&bytes) {
+            static NON_FINITE_WARN: std::sync::Once = std::sync::Once::new();
+            NON_FINITE_WARN.call_once(|| {
+                tracing::warn!(at = format_args!("{transform:#x}"), "host ray tracing: non-finite Transform3x4 rejected (said once)");
+            });
+            return Err(Refusal::Unreadable);
+        }
+        Some((transform, bytes))
     } else {
         None
     };
@@ -3423,11 +3543,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
         // The decoders can read title shader writes, just like the builds.
+        barriers::record_globals(
+            l,
+            &[Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] }],
+        );
         // SAFETY: an open list and a live buffer.
-        let base = unsafe {
-            l.list.ResourceBarrier(&[uav_barrier()]);
-            out.GetGPUVirtualAddress()
-        };
+        let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
@@ -3534,8 +3655,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             match synchronize {
                 InstanceWait::None => {}
-                InstanceWait::PriorWork => l.list.ResourceBarrier(&[uav_barrier()]),
-                InstanceWait::SameArray => l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]),
+                InstanceWait::PriorWork => barriers::record_globals(
+                    l,
+                    &[Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] }],
+                ),
+                InstanceWait::SameArray => barriers::record_buffers(
+                    l,
+                    &[Buffer {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                        resource: ready.copies._pool.as_raw(),
+                        offset: 0,
+                        size: u64::MAX,
+                    }],
+                ),
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
@@ -3547,10 +3680,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if !written.is_empty() {
         let barriers: Vec<_> = written
             .iter()
-            .map(|w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+            .map(|w| Buffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_BUILD_RTAS | SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: w.as_raw(),
+                offset: 0,
+                size: u64::MAX,
+            })
             .collect();
-        // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        barriers::record_buffers(l, &barriers);
         for w in &written {
             l.keep(w);
         }
@@ -3654,14 +3792,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             }
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            // In a block (whole or sparse) the build writes only bytes its validated span/bounds cover
+            // ([`built`]): an update the structure there no longer takes becomes a full build here,
+            // potentially larger than the block limit, and is refused (`#6369`).
+            if let Some(bound) = job.span.as_ref().map(|s| s.1).or(job.dest_limit) {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
+                if writes > bound {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
@@ -3836,8 +3973,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         // A prepared instance array can still be visible to later title work.
         if !instances_prepared.arrays.is_empty() {
-            // SAFETY: an open list.
-            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            barriers::record_globals(
+                l,
+                &[Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] }],
+            );
         }
         return passes;
     }
@@ -3853,8 +3992,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
             if !instances_prepared.arrays.is_empty() {
-                // SAFETY: an open list with instance array writes to finish.
-                unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+                barriers::record_globals(
+                    l,
+                    &[Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] }],
+                );
             }
             return passes;
         };
@@ -3864,16 +4005,23 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
-    let mut before = Vec::new();
     if !passes {
-        before.push(uav_barrier());
+        barriers::record_globals(
+            l,
+            &[Global { sync: [SYNC_ALL, SYNC_BUILD_RTAS | SYNC_COPY_RTAS], access: [ACCESS_COMMON, ACCESS_COMMON] }],
+        );
     }
     if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    }
-    if !before.is_empty() {
-        // SAFETY: an open list; the post-build buffer starts in common.
-        unsafe { l4.ResourceBarrier(&before) };
+        barriers::record_buffers(
+            l,
+            &[Buffer {
+                sync: [SYNC_ALL, SYNC_BUILD_RTAS | SYNC_EMIT_POSTBUILD_RTAS],
+                access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+                resource: p.resource.as_raw(),
+                offset: 0,
+                size: u64::MAX,
+            }],
+        );
     }
     l.note_rt_write();
     l.used_pipeline_static("[layer: host ray-tracing builds]");
@@ -3903,7 +4051,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&[uav_barrier()]);
+                barriers::record_globals(
+                    l,
+                    &[Global { sync: [SYNC_BUILD_RTAS, SYNC_BUILD_RTAS], access: [ACCESS_COMMON, ACCESS_COMMON] }],
+                );
             }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -3911,11 +4062,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        let mut after = vec![uav_barrier()];
-        if let Some(p) = &post {
-            after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
-        }
-        l4.ResourceBarrier(&after);
+    }
+    barriers::record_globals(
+        l,
+        &[Global {
+            sync: [SYNC_BUILD_RTAS | SYNC_COMPUTE_SHADING, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        }],
+    );
+    if let Some(p) = &post {
+        barriers::record_buffers(
+            l,
+            &[Buffer {
+                sync: [SYNC_BUILD_RTAS | SYNC_EMIT_POSTBUILD_RTAS, SYNC_COPY],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+                resource: p.resource.as_raw(),
+                offset: 0,
+                size: u64::MAX,
+            }],
+        );
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -4139,8 +4304,10 @@ fn give_sizes(
     }
     if copied {
         // Preserve the ordering after GPU copies into title memory.
-        // SAFETY: an open list.
-        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        barriers::record_globals(
+            l,
+            &[Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] }],
+        );
     }
 }
 
@@ -4328,28 +4495,6 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     if !unnamed.is_empty() {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
-    }
-}
-
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    }
-}
-
-fn pool_uav_barrier(pool: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: the barrier borrows the live pool for its call.
-                pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(pool) }),
-            }),
-        },
-        ..uav_barrier()
     }
 }
 
@@ -5845,5 +5990,39 @@ mod triangles_shader_tests {
         assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
         assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
         assert_eq!(POSITION_COUNTS_AT * 4, 34000);
+    }
+
+    #[test]
+    fn transform_3x4_finite_and_cpu_meta_validation() {
+        let mut ok_mat = [0u32; 12];
+        ok_mat[0] = 1.0f32.to_bits();
+        ok_mat[5] = 1.0f32.to_bits();
+        ok_mat[10] = 1.0f32.to_bits();
+        assert!(transform_floats_finite(&ok_mat));
+
+        let mut nan_mat = ok_mat;
+        nan_mat[3] = f32::NAN.to_bits();
+        assert!(!transform_floats_finite(&nan_mat));
+
+        let mut inf_mat = ok_mat;
+        inf_mat[7] = f32::INFINITY.to_bits();
+        assert!(!transform_floats_finite(&inf_mat));
+
+        assert!(validate_geom_cpu_meta(100, 12, 6, 300, 57).is_ok());
+        assert!(validate_geom_cpu_meta(0, 0, 6, 0, 0).is_ok());
+        assert!(validate_geom_cpu_meta(u32::MAX, u64::MAX / 2, 6, 3, 57).is_err());
+    }
+
+    #[test]
+    fn as_dest_bounds_6369_whole_and_sparse_alignment() {
+        assert!(check_as_dest_bounds(0x1_0000, 0x1_0000, 0x2_0000, 0x1_0000, 0x1_0000));
+        // Unaligned dest (not 256B aligned) must be refused.
+        assert!(!check_as_dest_bounds(0x1_0080, 0x1_0000, 0x2_0000, 0x1_0000, 0x100));
+        // Overflow past block_width (whole / 64 KiB sparse tile ceiling) must be refused.
+        assert!(!check_as_dest_bounds(0x2_8000, 0x1_0000, 0x2_0000, 0x1_0000, 0x1_0000));
+        // Larger than title range must be refused.
+        assert!(!check_as_dest_bounds(0x1_0000, 0x1_0000, 0x4_0000, 0x1_0000, 0x2_0000));
+        // Arithmetic overflow refused cleanly.
+        assert!(!check_as_dest_bounds(0x1_1000, 0x1_0000, u64::MAX, u64::MAX, u64::MAX));
     }
 }

@@ -179,6 +179,26 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// Clears stale descriptor holds (`HostHeap::kept`) on all live shader-visible
+/// view heaps that reference any `ID3D12Heap` in `retired_heaps`.
+pub(crate) fn retire_pool_heaps(retired_heaps: &[usize]) -> usize {
+    if retired_heaps.is_empty() {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cleared = 0usize;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: `SHADER_HEAPS` read lock prevents concurrent `Heap` drop.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            cleared += host.retire_pool_heaps(retired_heaps);
+        }
+    }
+    cleared
+}
+
 /// Runs `f` on `handle`'s host heap slot once materialized, or queues `index`
 /// in `pending` for replay on first bind when `heap.host` is not yet created.
 fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {

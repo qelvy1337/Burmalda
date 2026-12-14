@@ -41,7 +41,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -282,18 +282,133 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < UPSCALER_ROOM_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
+/// Frames remaining where `UPSCALER_ROOM` stays reserved across live `When::Reset` teardown (`C7`).
+static UPSCALER_HOLD_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+/// Holds `UPSCALER_ROOM` reserved for `frames` frames across upscaler transitions (`C7`).
+pub(crate) fn hold_upscaler_room(frames: u32) {
+    UPSCALER_HOLD_FRAMES.fetch_max(frames, Relaxed);
+}
+
+/// Advances the post-reset `UPSCALER_ROOM` hold counter by one present (`C7`).
+pub(crate) fn tick_upscaler_hold() {
+    let _ = UPSCALER_HOLD_FRAMES.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+}
+
 /// Whether Ray Reconstruction, frame generation, or an active native temporal
 /// upscaler (DLSS/FSR/XeSS) is taking extra card memory ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready()
-        || crate::dlssfg::generated_each() > 0
+    crate::rr::is_active()
+        || crate::dlssfg::offered_or_active()
         || (crate::dlss::is_native() && crate::dlss::active_upscaler())
+        || UPSCALER_HOLD_FRAMES.load(Relaxed) > 0
+}
+
+/// Normalized VRAM over-target pressure ratio in `0.0..=1.0` on `<= 13 GiB` GPUs (`C4`).
+pub(crate) fn vram_pressure_ratio() -> f32 {
+    let f = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).figures;
+    let Some(f) = f else { return 0.0 };
+    if f.budget == 0 || f.budget > (13 << 30) {
+        return 0.0;
+    }
+    let target = f.target();
+    if f.used <= target {
+        return 0.0;
+    }
+    let span = f.budget.saturating_sub(target).max(1);
+    ((f.used - target) as f32 / span as f32).clamp(0.0, 1.0)
 }
 
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+}
+
+/// Packed output resolution `(width << 32) | height` published by settings for VRAM guards (`#658`).
+static OUTPUT_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the active render/output dimensions for VRAM & Frame Generation safety checks.
+pub fn set_output_size(width: u32, height: u32) {
+    if width > 0 && height > 0 {
+        OUTPUT_SIZE.store((u64::from(width) << 32) | u64::from(height), Relaxed);
+    }
+}
+
+/// Active output `[width, height]`, defaulting to stock console dimensions (`3840x2160` Series X,
+/// `1920x1080` Series S) before or without an explicit override so `0x0` never bypasses 4K/8GB guards (`#658`).
+pub(crate) fn output_size() -> [u32; 2] {
+    let packed = OUTPUT_SIZE.load(Relaxed);
+    if packed != 0 {
+        let w = (packed >> 32) as u32;
+        let h = packed as u32;
+        if w > 0 && h > 0 {
+            return [w, h];
+        }
+    }
+    if crate::console::current() == crate::console::Console::SeriesS {
+        [1920, 1080]
+    } else {
+        [3840, 2160]
+    }
+}
+
+fn is_valid_hardware_adapter(desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> bool {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE};
+    let forbidden = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+    (desc.Flags & forbidden) == 0 && desc.VendorId != 0 && desc.DedicatedVideoMemory > 0
+}
+
+/// Selects the highest-performance hardware DXGI adapter (`#531`), filtering virtual/software/zero-VRAM
+/// display drivers (`C9`).
+pub(crate) fn select_high_perf_adapter() -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter1> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+    };
+    use windows::core::Interface;
+
+    // SAFETY: read-only DXGI factory and adapter enumeration.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
+            for i in 0.. {
+                let Ok(adapter): Result<IDXGIAdapter1, _> =
+                    factory6.EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                else {
+                    break;
+                };
+                if let Ok(desc) = adapter.GetDesc1()
+                    && is_valid_hardware_adapter(&desc)
+                {
+                    return Some(adapter);
+                }
+            }
+        }
+        let mut best: Option<(u64, IDXGIAdapter1)> = None;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else {
+                break;
+            };
+            if let Ok(desc) = adapter.GetDesc1()
+                && is_valid_hardware_adapter(&desc)
+            {
+                let vram = desc.DedicatedVideoMemory as u64;
+                if best.as_ref().is_none_or(|(b, _)| vram > *b) {
+                    best = Some((vram, adapter));
+                }
+            }
+        }
+        best.map(|(_, a)| a)
+    }
+}
+
+/// Probes dedicated VRAM in bytes from the primary high-performance hardware adapter before device creation.
+#[allow(dead_code)]
+pub(crate) fn probe_startup_vram_bytes() -> Option<u64> {
+    let adapter = select_high_perf_adapter()?;
+    // SAFETY: live IDXGIAdapter1 from DXGI.
+    unsafe { adapter.GetDesc1() }.ok().map(|d| d.DedicatedVideoMemory as u64)
 }
 
 /// Active local DXGI VRAM budget in bytes, or `0` if unavailable.
@@ -486,5 +601,29 @@ mod tests {
     fn the_target_is_unchanged_by_the_upscaler_room() {
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 16);
+    }
+
+    #[test]
+    fn hardware_adapter_filter_rejects_software_remote_and_zero_vram() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
+        };
+        let mut d = DXGI_ADAPTER_DESC1 {
+            VendorId: 0x10DE,
+            DedicatedVideoMemory: 8 << 30,
+            Flags: 0,
+            ..Default::default()
+        };
+        assert!(is_valid_hardware_adapter(&d));
+        d.Flags = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+        assert!(!is_valid_hardware_adapter(&d));
+        d.Flags = DXGI_ADAPTER_FLAG_REMOTE.0 as u32;
+        assert!(!is_valid_hardware_adapter(&d));
+        d.Flags = 0;
+        d.VendorId = 0;
+        assert!(!is_valid_hardware_adapter(&d));
+        d.VendorId = 0x10DE;
+        d.DedicatedVideoMemory = 0;
+        assert!(!is_valid_hardware_adapter(&d));
     }
 }

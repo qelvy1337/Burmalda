@@ -1,6 +1,7 @@
-﻿Version: burmalda-m29b-native-passthrough-fixes
+﻿Version: burmalda-m30c-vram-leak-fix
 Type: source
-Parent: burmalda-m27-rebrand (via m29a)
-Date: 2026-12-13
-Status: TESTED_OK
-Note: True 1:1 native passthrough (Mode 7), universal monitor auto-res, 12GB VRAM/residency, UAF #4946, Streamline zombie-FG, OwnedFast/stale_read, F10 input-focus, VIrage VICTORY_LOAD_DLLS host hook (0% shader cache)
+Parent: burmalda-m30b-0cache-fix
+ParentPath: C:\Users\leet\Desktop\Antigravity repo\GTA6\sources\burmalda-m30b-0cache-fix
+Created: 2026-12-14 17:11:16 +03:00
+Status: WIP
+Note: Fix +2GB/frame-reset AliasPool VRAM leak (poolheap/HostHeap::kept/regions/shadow) + clean build-clone hygiene

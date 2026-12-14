@@ -232,6 +232,7 @@ impl Pending {
         }
         let Some(made) = warmed else {
             notify_done();
+            notify_mem_gate();
             return;
         };
         let compute = made.is_some() && self.computes();
@@ -265,6 +266,7 @@ impl Pending {
             drop(made);
         }
         notify_done();
+        notify_mem_gate();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -523,6 +525,73 @@ fn notify_done() {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+}
+
+/// `#1557` / C6 memory-headroom gate for extra pipeline compiler threads.
+static MEM_GATE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static MEM_GATE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct MemGateWaiter;
+impl MemGateWaiter {
+    fn enter() -> Self {
+        MEM_GATE_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for MemGateWaiter {
+    fn drop(&mut self) {
+        MEM_GATE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Runtime opt-out for `#1557` pipeline memory gating (`LARP_PIPELINE_MEM_GATE=0`).
+fn mem_gate_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PIPELINE_MEM_GATE").ok().as_deref(),
+            Some("0" | "false" | "FALSE" | "off" | "OFF")
+        )
+    })
+}
+
+/// Hysteresis limits `(pause_bytes, resume_bytes)` calibrated by total physical RAM:
+/// `<= 16 GiB` rigs pause below 1024 MiB (`min(phys, commit)`) and resume at 2048 MiB;
+/// `> 16 GiB` rigs pause below 1536 MiB and resume at 2048 MiB.
+fn mem_gate_limits(total_phys_bytes: Option<u64>) -> (u64, u64) {
+    let is_16g_or_less = total_phys_bytes.is_some_and(|total| total <= (17 << 30));
+    let pause_bytes = if is_16g_or_less { 1024 << 20 } else { 1536 << 20 };
+    (pause_bytes, 2048 << 20)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mem_gate_should_wait(
+    worker: usize,
+    busy_workers: u64,
+    avail_bytes: u64,
+    already_throttled: bool,
+    pause_bytes: u64,
+    resume_bytes: u64,
+    enabled: bool,
+    work_active: bool,
+) -> bool {
+    if !enabled || !work_active || worker < THROTTLED_WORKERS || busy_workers == 0 {
+        return false;
+    }
+    if already_throttled {
+        avail_bytes < resume_bytes
+    } else {
+        avail_bytes < pause_bytes
+    }
+}
+
+pub(super) fn notify_mem_gate() {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if MEM_GATE_WAITERS.load(Ordering::SeqCst) != 0 {
+        let (lock, gate) = &MEM_GATE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        gate.notify_all();
     }
 }
 
@@ -892,6 +961,7 @@ fn feeder() {
                     }
                 }
                 end_episode();
+                notify_mem_gate();
                 tell_episode();
             }
         });
@@ -929,6 +999,8 @@ fn bump(p: &Arc<Pending>) {
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
         queue.requested.push_front(p.clone());
+        drop(queue);
+        notify_mem_gate();
     }
 }
 
@@ -1726,6 +1798,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        drop(queue);
+        if priority == REQUESTED {
+            notify_mem_gate();
+        }
     }
 }
 
@@ -1976,14 +2052,13 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
 /// compilation ends), preventing OOM / pagefile thrashing without deadlocking
 /// popped jobs.
 fn wait_for_commit_headroom(worker: usize) {
-    const RESUME_BYTES: u64 = 3 << 30;
     const SAMPLE_STRIDE: u64 = 8;
 
     static CHECKS: AtomicU64 = AtomicU64::new(0);
     static THROTTLED: AtomicBool = AtomicBool::new(false);
     static WARNED: AtomicBool = AtomicBool::new(false);
 
-    if worker < THROTTLED_WORKERS {
+    if worker < THROTTLED_WORKERS || !mem_gate_enabled() || BUSY.load(Ordering::Acquire) == 0 {
         return;
     }
     let already = THROTTLED.load(Ordering::Relaxed);
@@ -1993,7 +2068,14 @@ fn wait_for_commit_headroom(worker: usize) {
     let Some((mut commit, mut phys)) = avail_memory_headroom() else {
         return;
     };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
+    let (pause_bytes, resume_bytes) = mem_gate_limits(crate::host::total_physical_ram());
+    let mut avail = commit.min(phys);
+    let busy = BUSY.load(Ordering::Acquire);
+    let active = bulk_building() || waiting() > 0;
+    if !mem_gate_should_wait(worker, busy, avail, already, pause_bytes, resume_bytes, true, active) {
+        if already && avail >= resume_bytes {
+            THROTTLED.store(false, Ordering::Relaxed);
+        }
         return;
     }
     THROTTLED.store(true, Ordering::Relaxed);
@@ -2001,15 +2083,34 @@ fn wait_for_commit_headroom(worker: usize) {
         tracing::warn!(
             avail_commit_mb = commit >> 20,
             avail_phys_mb = phys >> 20,
-            "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
+            pause_mb = pause_bytes >> 20,
+            resume_mb = resume_bytes >> 20,
+            "host pipeline workers: low Windows memory headroom; throttling compile to 2 workers via MEM_GATE until memory drains"
         );
     }
-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
-        std::thread::sleep(Duration::from_millis(100));
+    while mem_gate_should_wait(
+        worker,
+        BUSY.load(Ordering::Acquire),
+        avail,
+        true,
+        pause_bytes,
+        resume_bytes,
+        mem_gate_enabled(),
+        bulk_building() || waiting() > 0,
+    ) {
+        let _waiter = MemGateWaiter::enter();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if BUSY.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let guard = MEM_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = MEM_GATE.1.wait_timeout(guard, Duration::from_millis(250));
+        drop(_waiter);
         match avail_memory_headroom() {
             Some((c, p)) => {
                 commit = c;
                 phys = p;
+                avail = commit.min(phys);
             }
             None => break,
         }
@@ -2294,9 +2395,10 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
-                        if bulk_building() {
+                        if bulk_building() || waiting() > 0 {
                             wait_for_commit_headroom(i);
-                        } else {
+                        }
+                        if !bulk_building() {
                             sync_driver_compiler_priority(false);
                         }
                         let asked = Instant::now();
@@ -2327,7 +2429,8 @@ fn workers() -> bool {
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         item.pending.make();
                         drop(item._slot);
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
+                        BUSY.fetch_sub(1, Ordering::AcqRel);
+                        notify_mem_gate();
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -2512,5 +2615,46 @@ mod tests {
         assert_eq!(q.active_total, 0);
         assert_eq!(q.active_requested, 0);
         assert_eq!(q.active_queued, 0);
+    }
+
+    #[test]
+    fn mem_gate_1557_condvar_wakeup_and_zero_worker_bypass() {
+        let (p16, r16) = mem_gate_limits(Some(16 << 30));
+        assert_eq!((p16, r16), (1024 << 20, 2048 << 20));
+        let (p32, r32) = mem_gate_limits(Some(32 << 30));
+        assert_eq!((p32, r32), (1536 << 20, 2048 << 20));
+
+        // Active workers > 0 throttles extra worker >= THROTTLED_WORKERS below pause threshold
+        // and keeps throttling across the hysteresis band until >= resume_bytes.
+        assert!(mem_gate_should_wait(2, 2, 900 << 20, false, p16, r16, true, true));
+        assert!(!mem_gate_should_wait(2, 2, 1200 << 20, false, p16, r16, true, true));
+        assert!(mem_gate_should_wait(2, 2, 1500 << 20, true, p16, r16, true, true));
+        assert!(!mem_gate_should_wait(2, 2, 2048 << 20, true, p16, r16, true, true));
+
+        // Zero active workers bypasses the gate immediately to avoid starving all compiles.
+        assert!(!mem_gate_should_wait(2, 0, 256 << 20, true, p16, r16, true, true));
+        // Primary throttled workers (0, 1) never block on MEM_GATE.
+        assert!(!mem_gate_should_wait(0, 2, 256 << 20, true, p16, r16, true, true));
+        assert!(!mem_gate_should_wait(1, 2, 256 << 20, true, p16, r16, true, true));
+
+        // Condvar wake signal arrives without waiting for the 250 ms fallback timeout.
+        let armed = Arc::new(AtomicBool::new(false));
+        let woken = Arc::new(AtomicBool::new(false));
+        let armed_bg = Arc::clone(&armed);
+        let woken_bg = Arc::clone(&woken);
+        let handle = std::thread::spawn(move || {
+            let _waiter = MemGateWaiter::enter();
+            let guard = MEM_GATE.0.lock().unwrap();
+            armed_bg.store(true, Ordering::Release);
+            let _ = MEM_GATE.1.wait_timeout(guard, Duration::from_secs(2));
+            woken_bg.store(true, Ordering::Release);
+        });
+        while !armed.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        notify_mem_gate();
+        handle.join().unwrap();
+        assert!(woken.load(Ordering::Acquire));
     }
 }

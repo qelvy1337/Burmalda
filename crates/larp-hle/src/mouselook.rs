@@ -465,7 +465,7 @@ unsafe extern "system" fn raw_wndproc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
-    if msg == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
+    if msg == WM_INPUT {
         raw_input(lparam);
     }
     // SAFETY: Win32 requires DefWindowProcW on WM_INPUT so the system frees the input buffer.
@@ -653,6 +653,12 @@ fn raw_input(lparam: isize) {
     }
     // SAFETY: a mouse's input.
     let mouse = unsafe { &raw.data.mouse };
+    // Always unlatch released mouse buttons from raw HID input even if not captured or in UI mode (#671).
+    // SAFETY: accessing the standard MOUSE button-flags half of the RAWMOUSE union.
+    crate::modules::gameinput::mnk::note_raw_button_up(unsafe { mouse.Anonymous.Anonymous.usButtonFlags });
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
     // Relative motion only (a tablet's absolute positions are left out).
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
         if mouse.lLastX != 0 || mouse.lLastY != 0 {

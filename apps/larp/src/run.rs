@@ -242,6 +242,8 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    // Read-first NVDRS check; at most one UAC prompt if driver profile bit needs admin write.
+    maybe_elevate_nvprofile(&temp.with_file_name(""));
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
@@ -663,5 +665,110 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+fn maybe_elevate_nvprofile(flag_dir: &Path) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static TRIED: AtomicBool = AtomicBool::new(false);
+
+    if std::env::var_os("LARP_NO_NVPROFILE_UAC").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    if TRIED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let declined = flag_dir.join("nvprofile_uac_declined.flag");
+    if declined.exists() {
+        return;
+    }
+    let larp_gpu::nvprofile::Outcome::Refused { needs_administrator: true, .. } =
+        larp_hle::nvprofile::ensure()
+    else {
+        return;
+    };
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[repr(C)]
+        struct ShellExecuteInfoW {
+            cb_size: u32,
+            f_mask: u32,
+            hwnd: *mut c_void,
+            lp_verb: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show: i32,
+            h_inst_app: *mut c_void,
+            lp_id_list: *mut c_void,
+            lp_class: *const u16,
+            hkey_class: *mut c_void,
+            dw_hot_key: u32,
+            h_icon_or_monitor: *mut c_void,
+            h_process: *mut c_void,
+        }
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteExW(exec_info: *mut ShellExecuteInfoW) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+        const SW_HIDE: i32 = 0;
+        const ERROR_CANCELLED: u32 = 1223;
+
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
+        let verb_w = wide(std::ffi::OsStr::new("runas"));
+        let file_w = wide(exe.as_os_str());
+        let params_w = wide(std::ffi::OsStr::new("--apply-nvprofile"));
+
+        let mut info = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: std::ptr::null_mut(),
+            lp_verb: verb_w.as_ptr(),
+            lp_file: file_w.as_ptr(),
+            lp_parameters: params_w.as_ptr(),
+            lp_directory: std::ptr::null(),
+            n_show: SW_HIDE,
+            h_inst_app: std::ptr::null_mut(),
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: std::ptr::null_mut(),
+            dw_hot_key: 0,
+            h_icon_or_monitor: std::ptr::null_mut(),
+            h_process: std::ptr::null_mut(),
+        };
+        // SAFETY: `info` points to NUL-terminated UTF-16 buffers kept alive across the call.
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            // SAFETY: thread-local Win32 error query.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                let _ = std::fs::write(&declined, b"declined\n");
+                tracing::info!("NVIDIA driver profile UAC declined by user; suppressing future prompts");
+            } else {
+                tracing::warn!(err, "NVIDIA driver profile elevation failed");
+            }
+            return;
+        }
+        if !info.h_process.is_null() {
+            // SAFETY: valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
+            unsafe {
+                WaitForSingleObject(info.h_process, 15_000);
+                CloseHandle(info.h_process);
+            }
+        }
     }
 }

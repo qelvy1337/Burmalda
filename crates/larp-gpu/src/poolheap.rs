@@ -63,11 +63,15 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH,
+    D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2,
+    ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
+
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const POOL_HEAP_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
 
 const PAGE: usize = 64 << 10;
 
@@ -189,11 +193,9 @@ pub(crate) fn refused() {
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&POOL_HEAP_KEY, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -201,6 +203,63 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
+}
+
+/// Returns the canonical `IUnknown` pointer of the `ID3D12Heap` pinned to
+/// `resource` via [`hold`], if any.
+pub(crate) fn heap_ptr_of(resource: &ID3D12Resource) -> Option<usize> {
+    let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut size = std::mem::size_of::<*mut std::ffi::c_void>() as u32;
+    // SAFETY: `raw` is a valid pointer-sized out-buffer; `GetPrivateData` on
+    // an interface stored via `SetPrivateDataInterface` AddRefs the returned
+    // `IUnknown*`, so we immediately wrap and drop it to avoid leaking a ref.
+    let ok = unsafe {
+        resource
+            .GetPrivateData(&POOL_HEAP_KEY, &mut size, Some((&mut raw as *mut *mut std::ffi::c_void).cast()))
+            .is_ok()
+    };
+    if !ok || size != std::mem::size_of::<*mut std::ffi::c_void>() as u32 || raw.is_null() {
+        return None;
+    }
+    let ptr = raw as usize;
+    // SAFETY: `GetPrivateData` AddRef'd `raw` on success.
+    let unk = unsafe { <windows::core::IUnknown as Interface>::from_raw(raw) };
+    drop(unk);
+    Some(ptr)
+}
+
+fn heap_iunknown_ptr(heap: &ID3D12Heap) -> usize {
+    heap.cast::<windows::core::IUnknown>().map_or_else(|_| heap.as_raw() as usize, |u| u.as_raw() as usize)
+}
+
+fn demote_retired_heaps(heaps: &[ID3D12Heap]) {
+    let Some(host) = crate::host::host() else { return };
+    let Ok(dev1) = host.device.cast::<ID3D12Device1>() else { return };
+    for heap in heaps {
+        if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+            let objects = [Some(pageable)];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_LOW];
+            // SAFETY: single valid heap pageable and matching priority pointer.
+            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+        }
+    }
+}
+
+fn partition_layouts(
+    layouts: Vec<Layout>,
+    placement: u64,
+    live: &[(usize, usize)],
+) -> (Vec<Layout>, Vec<Layout>) {
+    let mut keep = Vec::with_capacity(layouts.len());
+    let mut retired = Vec::new();
+    for layout in layouts {
+        if layout.placement == placement && live.contains(&layout.range) {
+            keep.push(layout);
+        } else {
+            retired.push(layout);
+        }
+    }
+    (keep, retired)
 }
 
 /// The description of a host buffer of `size` bytes, as
@@ -232,41 +291,78 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         return None;
     }
     let placement = crate::regions::pool_placements();
-    let mut g = state();
-    let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
-        let live = crate::regions::pool_ranges();
-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if s.refused.contains(&(range.0, range.1, placement)) {
-            return None;
-        }
-        match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
-            Err(Why::Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
+    let mut retired_heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut retired_ptrs: Vec<usize> = Vec::new();
+    let result = {
+        let mut g = state();
+        let s = g.as_mut()?;
+        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+            let live = crate::regions::pool_ranges();
+            let existing = std::mem::take(&mut s.layouts);
+            let (keep, retired) = partition_layouts(existing, placement, &live);
+            s.layouts = keep;
+            for layout in retired {
+                for heap in layout.heaps {
+                    let ptr = heap_iunknown_ptr(&heap);
+                    if !retired_ptrs.contains(&ptr) {
+                        retired_ptrs.push(ptr);
+                    }
+                    retired_heaps.push(heap);
+                }
+            }
+            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+            if s.refused.contains(&(range.0, range.1, placement)) {
+                None
+            } else {
+                match lay_out(&s.members, range, placement) {
+                    Ok(layout) => {
+                        s.layouts.push(layout);
+                        let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+                        let Some(place) = layout.places.get(&address) else {
+                            COUNT[LATE].fetch_add(1, Relaxed);
+                            return None;
+                        };
+                        if !same(&place.desc, desc) {
+                            COUNT[UNLIKE].fetch_add(1, Relaxed);
+                            return None;
+                        }
+                        Some((layout.heaps[place.heap].clone(), place.offset))
+                    }
+                    Err(Why::Busy) => {
+                        COUNT[BUSY].fetch_add(1, Relaxed);
+                        None
+                    }
+                    Err(Why::NoHeap) => {
+                        COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                        s.refused.push((range.0, range.1, placement));
+                        None
+                    }
+                }
+            }
+        } else {
+            let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+            let Some(place) = layout.places.get(&address) else {
+                COUNT[LATE].fetch_add(1, Relaxed);
+                return None;
+            };
+            if !same(&place.desc, desc) {
+                COUNT[UNLIKE].fetch_add(1, Relaxed);
                 return None;
             }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
-                s.refused.push((range.0, range.1, placement));
-                return None;
-            }
+            Some((layout.heaps[place.heap].clone(), place.offset))
         }
-    }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
-    let Some(place) = layout.places.get(&address) else {
-        COUNT[LATE].fetch_add(1, Relaxed);
-        return None;
     };
-    if !same(&place.desc, desc) {
-        COUNT[UNLIKE].fetch_add(1, Relaxed);
-        return None;
+    if !retired_heaps.is_empty() {
+        demote_retired_heaps(&retired_heaps);
+        let cleared = crate::descriptor::retire_pool_heaps(&retired_ptrs);
+        tracing::info!(
+            heaps = retired_heaps.len(),
+            cleared_slots = cleared,
+            "alias pool: retired old layout heaps (demoted to LOW, cleared stale descriptor holds)"
+        );
+        drop(retired_heaps);
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    result
 }
 
 enum Why {
@@ -586,7 +682,8 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::allowed_overlap;
+    use super::{Layout, allowed_overlap, partition_layouts};
+    use std::collections::HashMap;
 
     #[test]
     fn allowed_overlap_scales_common_console_bytes_to_host_size() {
@@ -596,5 +693,27 @@ mod overlap_tests {
         assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
         // Full overlap caps at the smaller member's host size.
         assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn partition_layouts_evicts_old_placement_and_dead_ranges() {
+        let mk = |range, placement| Layout {
+            range,
+            placement,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+        };
+        let layouts = vec![
+            mk((0x1000, 0x2000), 1),
+            mk((0x3000, 0x4000), 2),
+            mk((0x5000, 0x6000), 2),
+        ];
+        let live = [(0x3000, 0x4000)];
+        let (keep, retired) = partition_layouts(layouts, 2, &live);
+        assert_eq!(keep.len(), 1);
+        assert_eq!(keep[0].range, (0x3000, 0x4000));
+        assert_eq!(retired.len(), 2);
+        assert_eq!(retired[0].range, (0x1000, 0x2000));
+        assert_eq!(retired[1].range, (0x5000, 0x6000));
     }
 }

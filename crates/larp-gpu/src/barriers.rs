@@ -97,6 +97,10 @@ pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+pub(crate) const SYNC_RAYTRACING: u32 = 0x100;
+pub(crate) const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+pub(crate) const SYNC_COPY_RTAS: u32 = 0x100_0000;
+pub(crate) const SYNC_EMIT_POSTBUILD_RTAS: u32 = 0x4000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -105,16 +109,44 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+pub(crate) const ACCESS_RTAS_READ: u32 = 0x4000;
+pub(crate) const ACCESS_RTAS_WRITE: u32 = 0x8000;
+pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12 as d3d;
+    assert!(SYNC_RAYTRACING == d3d::D3D12_BARRIER_SYNC_RAYTRACING.0 as u32);
+    assert!(
+        SYNC_BUILD_RTAS
+            == d3d::D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+    );
+    assert!(
+        SYNC_COPY_RTAS
+            == d3d::D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+    );
+    assert!(
+        SYNC_EMIT_POSTBUILD_RTAS
+            == d3d::D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+                as u32
+    );
+    assert!(
+        ACCESS_RTAS_READ
+            == d3d::D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32
+    );
+    assert!(
+        ACCESS_RTAS_WRITE
+            == d3d::D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32
+    );
+};
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
-const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
+pub(crate) const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
 pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
@@ -198,12 +230,12 @@ const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
 /// D3D12 Enhanced Barriers requires for buffer barriers).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Buffer {
-    sync: [u32; 2],
-    access: [u32; 2],
-    resource: *mut core::ffi::c_void,
-    offset: u64,
-    size: u64,
+pub(crate) struct Buffer {
+    pub(crate) sync: [u32; 2],
+    pub(crate) access: [u32; 2],
+    pub(crate) resource: *mut core::ffi::c_void,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
 }
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
@@ -217,9 +249,9 @@ pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
     pub(crate) layout: [u32; 2],
-    resource: *mut core::ffi::c_void,
+    pub(crate) resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
-    flags: u32,
+    pub(crate) flags: u32,
 }
 
 /// Every subresource of a texture, as a barrier's range.
@@ -1167,12 +1199,66 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Records Enhanced global barriers into `list`, sanitizing for async `COMPUTE` lists.
+pub(crate) fn record_globals(list: &HostList, globals: &[Global]) {
+    if globals.is_empty() {
+        return;
+    }
+    list.note_gpu_barrier_work();
+    record(&list.list7, globals, &[]);
+}
+
+/// Records Enhanced buffer barriers into `list`, sanitizing for async `COMPUTE` lists.
+pub(crate) fn record_buffers(list: &HostList, buffers: &[Buffer]) {
+    if buffers.is_empty() {
+        return;
+    }
+    list.note_gpu_barrier_work();
+    let on_compute = crate::queues::async_compute()
+        && unsafe { list.list7.GetType() }
+            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if on_compute {
+        let sanitized: Vec<Buffer> = buffers
+            .iter()
+            .map(|b| {
+                let (sb, ab) = compute_global_side(b.sync[0], b.access[0]);
+                let (sa, aa) = compute_global_side(b.sync[1], b.access[1]);
+                Buffer { sync: [sb, sa], access: [ab, aa], ..*b }
+            })
+            .collect();
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: sanitized.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: sanitized.as_ptr().cast() },
+        };
+        // SAFETY: an open compute list; `sanitized` and borrowed resources outlive the call.
+        unsafe { list.list7.Barrier(&[group]) };
+        return;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: buffers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr().cast() },
+    };
+    // SAFETY: an open list; `Buffer` matches `D3D12_BUFFER_BARRIER`, `buffers` outlives the call.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
-    // Valid on COMPUTE: ALL, COMPUTE_SHADING, COPY, EXECUTE_INDIRECT,
+    // Valid on COMPUTE: ALL, COMPUTE_SHADING, RAYTRACING, COPY, EXECUTE_INDIRECT,
     // BUILD/COPY/EMIT_POSTBUILD_INFO RTAS, CLEAR_UAV, SPLIT.
-    const VALID: u32 = 0x1 | 0x80 | 0x200 | 0x800 | 0x80_0000 | 0x100_0000 | 0x200_0000 | 0x400_0000 | 0x8000_0000;
+    const VALID: u32 = SYNC_ALL
+        | SYNC_COMPUTE_SHADING
+        | SYNC_RAYTRACING
+        | SYNC_COPY
+        | SYNC_EXECUTE_INDIRECT
+        | SYNC_EMIT_POSTBUILD_RTAS
+        | 0x8000
+        | SYNC_BUILD_RTAS
+        | SYNC_COPY_RTAS
+        | 0x8000_0000;
     if sync == SYNC_NONE || sync == SYNC_ALL {
         return sync;
     }
@@ -1196,8 +1282,15 @@ fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
     }
     // Valid on COMPUTE global barriers: COMMON(0), CONSTANT_BUFFER(0x2), UAV(0x10),
     // SRV(0x80), INDIRECT_ARGUMENT(0x200), COPY_DEST(0x400), COPY_SOURCE(0x800),
-    // RTAS_READ(0x100000), RTAS_WRITE(0x200000).
-    const VALID: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x400 | 0x800 | 0x10_0000 | 0x20_0000;
+    // RTAS_READ(0x4000), RTAS_WRITE(0x8000).
+    const VALID: u32 = 0x2
+        | ACCESS_UNORDERED_ACCESS
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_INDIRECT_ARGUMENT
+        | ACCESS_COPY_DEST
+        | ACCESS_COPY_SOURCE
+        | ACCESS_RTAS_READ
+        | ACCESS_RTAS_WRITE;
     if access == ACCESS_COMMON {
         return (sync, ACCESS_COMMON);
     }

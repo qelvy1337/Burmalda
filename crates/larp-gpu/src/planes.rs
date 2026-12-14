@@ -257,6 +257,42 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_with_hdr(host, list, back, size, format, plane, viewed, blend, crate::hdr::hdr_active())
+}
+
+/// Clears `dst` to transparent black and composites UI `planes` over it for `#1574` UI recomposition.
+pub(crate) fn record_ui_recomp(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    dst: &ID3D12Resource,
+    size: [u32; 2],
+    dst_fmt: DXGI_FORMAT,
+    planes: &[(&ID3D12Resource, DXGI_FORMAT)],
+    hdr: bool,
+) -> bool {
+    let target = host.rtv(0, Some(dst), None);
+    // SAFETY: open host command list and live RTV of `dst`.
+    unsafe { list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 0.0], None) };
+    let mut ok = true;
+    for &(plane, viewed) in planes {
+        if !record_with_hdr(host, list, dst, size, dst_fmt, plane, viewed, true, hdr) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+fn record_with_hdr(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    hdr: bool,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -280,7 +316,6 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
         let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
         let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);

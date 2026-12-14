@@ -38,9 +38,10 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
@@ -75,6 +76,14 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DlssgFormats {
+    pub hudless: u32,
+    pub ui: u32,
+    pub ui_recomp: bool,
+}
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -1006,7 +1015,14 @@ pub(crate) struct Tag<'a> {
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
 /// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    ui: Option<Tag>,
+) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -1035,8 +1051,9 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
         Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
         hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
+        ui.as_ref().map(|u| (resource(u), BUFFER_UI_COLOR_AND_ALPHA, u.extent)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 3, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
@@ -1062,13 +1079,19 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     result == 0
 }
 
-/// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
-/// frames generated.
-static GIVEN: AtomicU32 = AtomicU32::new(0);
+/// The DLSS-G options last given (`0`: none yet; bit-packed mode/count/retain/formats).
+static GIVEN: AtomicU64 = AtomicU64::new(0);
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
 /// 3x/4x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
 /// maximum so we don't churn `slDLSSGSetOptions` on every present.
 static STEPPED_DOWN_MAX: AtomicU32 = AtomicU32::new(0);
+/// Frames where `STEPPED_DOWN_MAX` latching is inhibited after reset/rearm (`C9`).
+static STEPPED_DOWN_INHIBIT: AtomicU32 = AtomicU32::new(0);
+
+/// Inhibits latching `STEPPED_DOWN_MAX` for `frames` frames after focus/reset recovery (`C9`).
+pub(crate) fn inhibit_stepped_down(frames: u32) {
+    STEPPED_DOWN_INHIBIT.fetch_max(frames, Relaxed);
+}
 
 /// Hard ceiling recorded if `slDLSSGSetOptions` explicitly refused a higher
 /// requested frame count on this card/driver.
@@ -1077,8 +1100,14 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
     (cap > 0).then_some(cap)
 }
 
-fn dlssg_key(on: bool, count: u32, retain: bool) -> u32 {
-    1 + u32::from(on) * 16 + u32::from(retain) * 8 + count
+fn dlssg_key(on: bool, count: u32, retain: bool, fmts: DlssgFormats) -> u64 {
+    1u64
+        | (u64::from(on) << 1)
+        | (u64::from(retain) << 2)
+        | (u64::from(fmts.ui_recomp) << 3)
+        | (u64::from(count & 0xF) << 4)
+        | (u64::from(fmts.hudless & 0xFFFF) << 8)
+        | (u64::from(fmts.ui & 0xFFFF) << 24)
 }
 
 #[inline]
@@ -1087,8 +1116,13 @@ const fn effective_dlssg_count(count: u32) -> u32 {
     if count == 0 { 1 } else { count }
 }
 
-fn dlssg_impl(on: bool, count: u32, retain: bool) -> Option<u32> {
+fn dlssg_impl(on: bool, count: u32, retain: bool, fmts: DlssgFormats) -> Option<u32> {
     let api = api()?;
+    let inhibited = if on {
+        STEPPED_DOWN_INHIBIT.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+    } else {
+        false
+    };
     let requested = effective_dlssg_count(count);
     let effective = if on {
         let cap = STEPPED_DOWN_MAX.load(Relaxed);
@@ -1096,7 +1130,7 @@ fn dlssg_impl(on: bool, count: u32, retain: bool) -> Option<u32> {
     } else {
         requested
     };
-    let key = dlssg_key(on, effective, retain);
+    let key = dlssg_key(on, effective, retain, fmts);
     if GIVEN.load(Relaxed) == key {
         return Some(effective);
     }
@@ -1118,18 +1152,18 @@ fn dlssg_impl(on: bool, count: u32, retain: bool) -> Option<u32> {
             color_buffer_format: 0,
             mvec_buffer_format: 0,
             depth_buffer_format: 0,
-            hudless_buffer_format: 0,
-            ui_buffer_format: 0,
+            hudless_buffer_format: fmts.hudless,
+            ui_buffer_format: fmts.ui,
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: u8::from(fmts.ui_recomp),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.
         let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
         if dlssg_result_ok(result) {
-            if on && try_count < requested {
+            if on && try_count < requested && !inhibited {
                 STEPPED_DOWN_MAX.store(try_count, Relaxed);
                 tracing::info!(
                     requested,
@@ -1137,7 +1171,7 @@ fn dlssg_impl(on: bool, count: u32, retain: bool) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(dlssg_key(on, try_count, retain), Relaxed);
+            GIVEN.store(dlssg_key(on, try_count, retain, fmts), Relaxed);
             tracing::debug!(on, count = try_count, retain, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
@@ -1155,17 +1189,19 @@ fn dlssg_impl(on: bool, count: u32, retain: bool) -> Option<u32> {
 /// are kept while it is off, so it comes back without a stall.
 /// Returns `Some(active_count)` on success (possibly stepped down to what the
 /// card supports), or `None` if Streamline refused even 1 generated frame.
-pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
-    dlssg_impl(on, count, true)
+pub(crate) fn dlssg(on: bool, count: u32, fmts: DlssgFormats) -> Option<u32> {
+    dlssg_impl(on, count, true, fmts)
 }
 
 /// Turns DLSS-G off without `RETAIN_RESOURCES_WHEN_OFF` so Streamline
 /// immediately releases its internal GPU allocations and swap-chain holds.
 pub(crate) fn dlssg_release() {
-    if dlssg_impl(false, 1, false).is_none() && dlssg_impl(false, 1, true).is_none() {
-        GIVEN.store(0, Relaxed);
+    if dlssg_impl(false, 1, false, DlssgFormats::default()).is_none()
+        && dlssg_impl(false, 1, true, DlssgFormats::default()).is_none()
+    {
         tracing::warn!("Streamline: failed to turn DLSS-G off cleanly on release");
     }
+    GIVEN.store(0, Relaxed);
 }
 
 /// Schedules a clean two-frame off -> on `slDLSSGSetOptions` cycle regardless
@@ -1173,14 +1209,14 @@ pub(crate) fn dlssg_release() {
 /// retries without calling `slDLSSGSetOptions` twice on the same frame (#227).
 ///
 /// This frame calls `slDLSSGSetOptions(Off)` once and leaves `GIVEN` in the off
-/// state; the next present's `dlssg(true, count)` call sees `GIVEN != on` and
+/// state; the next present's `dlssg(true, count, fmts)` call sees `GIVEN != on` and
 /// re-enables DLSS-G cleanly on frame N+1.
 pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
     let requested = count.clamp(1, 3);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
     let effective = if cap > 0 { requested.min(cap) } else { requested };
     GIVEN.store(0, Relaxed);
-    let _ = dlssg(false, 1);
+    let _ = dlssg(false, 1, DlssgFormats::default());
     Some(effective)
 }
 
@@ -1257,6 +1293,55 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     }
 }
 
+/// Queries Streamline's latest optical-flow inputs processing fence & value (`#6189`).
+pub(crate) fn latest_inputs_fence() -> Option<(usize, u64)> {
+    let api = api()?;
+    let mut state = DlssgState {
+        base: Base::new(Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]), 4),
+        estimated_vram_usage_in_bytes: 0,
+        status: 0,
+        min_width_or_height: 0,
+        num_frames_actually_presented: 0,
+        num_frames_to_generate_max: 0,
+        reserved4: 0,
+        is_vsync_support_available: 0,
+        inputs_processing_completion_fence: std::ptr::null_mut(),
+        last_present_inputs_processing_completion_fence_value: 0,
+        is_dynamic_mfg_supported: 0,
+    };
+    let viewport = viewport();
+    // SAFETY: SDK layout for `slDLSSGGetState`.
+    let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
+    if dlssg_result_ok(result)
+        && !state.inputs_processing_completion_fence.is_null()
+        && state.last_present_inputs_processing_completion_fence_value > 0
+    {
+        Some((
+            state.inputs_processing_completion_fence as usize,
+            state.last_present_inputs_processing_completion_fence_value,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Waits up to `timeout` on Streamline's `inputs_processing_completion_fence` via borrowed COM (`C2`/`#6189`).
+pub(crate) fn wait_inputs_fence(timeout: Duration) -> (usize, u64) {
+    let Some((raw, val)) = latest_inputs_fence() else {
+        return (0, 0);
+    };
+    let ptr = raw as *mut c_void;
+    // SAFETY: `ptr` is non-null from live Streamline state; `from_raw_borrowed` never AddRefs/Releases.
+    if let Some(fence) = unsafe { ID3D12Fence::from_raw_borrowed(&ptr) } {
+        let until = Instant::now() + timeout;
+        // SAFETY: borrowed live `ID3D12Fence`.
+        while unsafe { fence.GetCompletedValue() } < val && Instant::now() < until {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+    (raw, val)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1327,13 +1412,18 @@ mod tests {
 
     #[test]
     fn dlssg_key_distinguishes_retain_and_release() {
-        let off_retain = dlssg_key(false, 0, true);
-        let off_release = dlssg_key(false, 0, false);
-        let off_retain_1 = dlssg_key(false, 1, true);
-        let on_1 = dlssg_key(true, 1, true);
+        use super::DlssgFormats;
+        let base = DlssgFormats::default();
+        let hdr_ui = DlssgFormats { hudless: 24, ui: 10, ui_recomp: true };
+        let off_retain = dlssg_key(false, 0, true, base);
+        let off_release = dlssg_key(false, 0, false, base);
+        let off_retain_1 = dlssg_key(false, 1, true, base);
+        let on_1 = dlssg_key(true, 1, true, base);
+        let on_ui = dlssg_key(true, 1, true, hdr_ui);
         assert_ne!(off_retain, off_release);
         assert_ne!(off_retain_1, off_release);
         assert_ne!(on_1, off_retain_1);
+        assert_ne!(on_1, on_ui);
     }
 
     #[test]

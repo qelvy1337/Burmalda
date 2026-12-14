@@ -267,6 +267,80 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Host physical RAM / commit headroom floor (`#1162` + C6): returns `true`
+/// when `card_for` should keep copies in host memory instead of committing
+/// twin card buffers. Hysteresis avoids rapid flip-flopping.
+pub(crate) fn update_ram_floor(avail: u64, trip: u64, clear: u64, tripped: bool) -> bool {
+    trip != 0 && if tripped { avail <= clear } else { avail < trip }
+}
+
+fn ram_floor_limits_mb() -> (u64, u64) {
+    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        if let Ok(raw) = std::env::var("LARP_HOST_RAM_FLOOR_MB")
+            && let Ok(mb) = raw.trim().parse::<u64>()
+        {
+            return if mb == 0 { (0, 0) } else { (mb, mb.saturating_add(256)) };
+        }
+        let total_gib = crate::host::total_physical_ram().map_or(16, |b| b >> 30);
+        if total_gib <= 16 { (1024, 2048) } else { (1536, 2048) }
+    })
+}
+
+fn ram_floor_tripped() -> bool {
+    let (trip_mb, clear_mb) = ram_floor_limits_mb();
+    if trip_mb == 0 {
+        return false;
+    }
+    static TRIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST_PROBE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = crate::host::now_ms();
+    let prev_ms = LAST_PROBE_MS.load(Ordering::Relaxed);
+    let was = TRIPPED.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev_ms) < 250 && prev_ms != 0 {
+        return was;
+    }
+    if LAST_PROBE_MS
+        .compare_exchange(prev_ms, now_ms.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return TRIPPED.load(Ordering::Relaxed);
+    }
+    let avail = match (crate::host::available_physical_ram(), crate::host::available_commit_headroom()) {
+        (Some(p), Some(c)) => p.min(c),
+        (Some(p), None) | (None, Some(p)) => p,
+        (None, None) => return was,
+    };
+    let next = update_ram_floor(avail, trip_mb << 20, clear_mb << 20, was);
+    if next != was {
+        TRIPPED.store(next, Ordering::Relaxed);
+        if next {
+            tracing::warn!(
+                avail_mb = avail >> 20,
+                trip_mb,
+                clear_mb,
+                "shadow: low host RAM/commit headroom (#1162); pausing new card-side twin buffers"
+            );
+            crate::pager::decommit_kept_arena();
+        } else {
+            tracing::info!(
+                avail_mb = avail >> 20,
+                clear_mb,
+                "shadow: host RAM/commit headroom recovered (#1162)"
+            );
+        }
+    }
+    next
+}
+
+/// Non-blocking summary `(buffers_count, loose_count, carded_bytes)` for `LARP_DRIFT_DIAG`.
+pub(crate) fn diag_counts() -> (usize, usize, u64) {
+    let bufs = BUFFERS.try_read().map_or(0, |b| b.len());
+    let loose = LOOSE.try_lock().map_or(0, |l| l.len());
+    let carded = CARD_BYTES[0].load(Ordering::Relaxed);
+    (bufs, loose, carded)
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
@@ -274,6 +348,10 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
+        return None;
+    }
+    if ram_floor_tripped() {
+        *spilled = true;
         return None;
     }
     let host = host()?;
@@ -4636,19 +4714,62 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
+/// Lock-free read with mutex-serialized retry on transient OOM (`#6324`):
+/// unlike raw `OnceLock<Option<T>>`, `None` results are never memoized, so later
+/// calls retry cleanly once host memory recovers.
+pub(crate) fn kept_once<T: Clone>(
+    cell: &std::sync::OnceLock<T>,
+    gate: &Mutex<()>,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(val) = cell.get() {
+        return Some(val.clone());
+    }
+    let _g = gate.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(val) = cell.get() {
+        return Some(val.clone());
+    }
+    let val = make()?;
+    let _ = cell.set(val.clone());
+    Some(val)
+}
+
+/// The GPU address of 64 KiB of zero bytes in a buffer of ours that lives
+/// for the run: a raw view at a null address reads zeros from there.
+///
+/// A resource of `host::shared_buffer`'s own, not of the shadow buffers'
+/// own, which may be let go.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static GATE: Mutex<()> = Mutex::new(());
+    kept_once(&ZEROS, &GATE, || {
+        // A committed resource starts zeroed.
+        let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+        crate::host::name(&buffer, || "zeros for views at a null address".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    })
+    .map(|z| z.1)
+}
+
+/// Zero-filled backing buffer large enough for `SLOT_STRIDES_COUNT * 4` bytes
+/// used as an OOM fallback for `HostHeap::strides_gpu` (`#6324`).
+pub(crate) fn heap_table_zeros() -> Option<u64> {
+    static TABLE_ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static GATE: Mutex<()> = Mutex::new(());
+    let need = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4;
+    if need <= NULL_PAGE {
+        return zeros();
+    }
+    kept_once(&TABLE_ZEROS, &GATE, || {
+        let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, need)?;
+        crate::host::name(&buffer, || "zeros for heap tables OOM fallback".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -5370,6 +5491,67 @@ pub(crate) fn evict_loose_overlapping(at: u64, len: u64) {
     for (k, l) in evicted {
         crate::descriptor::stage::changed(k, k.saturating_add(l));
     }
+}
+
+fn overlaps_any_range(start: u64, end: u64, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(b, e)| {
+        let b = b as u64;
+        let e = e as u64;
+        b < e && start < e && end > b
+    })
+}
+
+/// Retires pool-owned (`owned && !taken`) shadow copies in `BUFFERS` and `LOOSE`
+/// whose ranges overlap `ranges`, and invalidates staged descriptor views over them.
+pub(crate) fn retire_pool_ranges(ranges: &[(usize, usize)]) -> usize {
+    if ranges.is_empty() {
+        return 0;
+    }
+    let mut retired: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        let keys: Vec<(u64, usize)> = map
+            .iter()
+            .filter(|&(&(start, _), entry)| {
+                !entry.taken
+                    && entry.shadow.as_ref().is_some_and(|s| s.owned && !s.taken)
+                    && overlaps_any_range(start, entry.end, ranges)
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            if let Some(entry) = map.remove(&key)
+                && let Some(shadow) = entry.shadow
+            {
+                retired.push(shadow);
+            }
+        }
+    }
+    {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|&(&(start, len), shadow)| {
+                shadow.owned && !shadow.taken && overlaps_any_range(start, start.saturating_add(len), ranges)
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            if let Some(shadow) = map.remove(&key) {
+                retired.push(shadow);
+            }
+        }
+    }
+    for &(b, e) in ranges {
+        if b < e {
+            crate::descriptor::stage::changed(b as u64, e as u64);
+        }
+    }
+    let count = retired.len();
+    for shadow in retired {
+        crate::host::retire(shadow);
+    }
+    count
 }
 
 #[track_caller]
@@ -6247,5 +6429,41 @@ mod carded_tests {
         assert_eq!(Arc::strong_count(slot), 2);
         drop(shared);
         assert_eq!(Arc::strong_count(slot), 1);
+    }
+
+    #[test]
+    fn ram_floor_hysteresis_1024_1536_2048() {
+        const MIB: u64 = 1 << 20;
+        // <= 16 GiB profile: trip < 1024 MiB, clear > 2048 MiB.
+        assert!(!super::update_ram_floor(1024 * MIB, 1024 * MIB, 2048 * MIB, false));
+        assert!(super::update_ram_floor(1023 * MIB, 1024 * MIB, 2048 * MIB, false));
+        assert!(super::update_ram_floor(2048 * MIB, 1024 * MIB, 2048 * MIB, true));
+        assert!(!super::update_ram_floor(2049 * MIB, 1024 * MIB, 2048 * MIB, true));
+        // > 16 GiB profile: trip < 1536 MiB, clear > 2048 MiB.
+        assert!(!super::update_ram_floor(1536 * MIB, 1536 * MIB, 2048 * MIB, false));
+        assert!(super::update_ram_floor(1535 * MIB, 1536 * MIB, 2048 * MIB, false));
+        assert!(super::update_ram_floor(2048 * MIB, 1536 * MIB, 2048 * MIB, true));
+        assert!(!super::update_ram_floor(2049 * MIB, 1536 * MIB, 2048 * MIB, true));
+        assert!(!super::update_ram_floor(128 * MIB, 0, 256 * MIB, false));
+    }
+
+    #[test]
+    fn kept_once_retries_transient_oom() {
+        use std::sync::{Mutex, OnceLock};
+        let cell: OnceLock<u64> = OnceLock::new();
+        let gate = Mutex::new(());
+        assert_eq!(super::kept_once(&cell, &gate, || None), None);
+        assert_eq!(super::kept_once(&cell, &gate, || Some(42)), Some(42));
+        assert_eq!(super::kept_once(&cell, &gate, || Some(99)), Some(42));
+    }
+
+    #[test]
+    fn overlaps_any_range_matches_retired_pool_spans_only() {
+        let ranges = [(0x1000_0000usize, 0x1010_0000usize)];
+        assert!(super::overlaps_any_range(0x1000_1000, 0x1000_2000, &ranges));
+        assert!(super::overlaps_any_range(0x0fff_f000, 0x1000_1000, &ranges));
+        assert!(!super::overlaps_any_range(0x1010_0000, 0x1010_1000, &ranges));
+        assert!(!super::overlaps_any_range(0x0fff_0000, 0x1000_0000, &ranges));
+        assert_eq!(super::retire_pool_ranges(&[]), 0);
     }
 }

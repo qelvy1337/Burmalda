@@ -67,6 +67,7 @@ fn is_mouse_button(vk: u8) -> bool {
 /// virtual key: a press the 8 ms poll races with is still seen, and a
 /// release is the real button-up.
 static LATCHED: AtomicU32 = AtomicU32::new(0);
+static STALE_LATCHED: AtomicU32 = AtomicU32::new(0);
 
 fn latched(vk: u8) -> bool {
     LATCHED.load(Relaxed) & (1 << vk) != 0
@@ -75,6 +76,59 @@ fn latched(vk: u8) -> bool {
 /// Forgets every button: the focus is gone, so no button-up is coming.
 pub(crate) fn forget_buttons() {
     LATCHED.store(0, Relaxed);
+    STALE_LATCHED.store(0, Relaxed);
+}
+
+/// Clears latched mouse buttons directly from raw HID `usButtonFlags` (`#671`).
+pub(crate) fn note_raw_button_up(flags: u16) {
+    const RI_MOUSE_BUTTON_1_UP: u16 = 0x0002;
+    const RI_MOUSE_BUTTON_2_UP: u16 = 0x0008;
+    const RI_MOUSE_BUTTON_3_UP: u16 = 0x0020;
+    const RI_MOUSE_BUTTON_4_UP: u16 = 0x0080;
+    const RI_MOUSE_BUTTON_5_UP: u16 = 0x0200;
+    let mut clear = 0u32;
+    if flags & RI_MOUSE_BUTTON_1_UP != 0 {
+        clear |= 1 << 1;
+    }
+    if flags & RI_MOUSE_BUTTON_2_UP != 0 {
+        clear |= 1 << 2;
+    }
+    if flags & RI_MOUSE_BUTTON_3_UP != 0 {
+        clear |= 1 << 4;
+    }
+    if flags & RI_MOUSE_BUTTON_4_UP != 0 {
+        clear |= 1 << 5;
+    }
+    if flags & RI_MOUSE_BUTTON_5_UP != 0 {
+        clear |= 1 << 6;
+    }
+    if clear != 0 {
+        LATCHED.fetch_and(!clear, Relaxed);
+        STALE_LATCHED.fetch_and(!clear, Relaxed);
+    }
+}
+
+fn reconcile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_MNK_RECONCILE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+/// Unlatches mouse buttons seen released across two consecutive 8 ms polls (`#671`).
+fn reconcile_latched_buttons(physical: u32) {
+    if !reconcile_enabled() {
+        return;
+    }
+    let stale = LATCHED.load(Relaxed) & !physical;
+    let prev = STALE_LATCHED.swap(stale, Relaxed);
+    let drop = prev & stale;
+    if drop != 0 {
+        LATCHED.fetch_and(!drop, Relaxed);
+    }
 }
 
 /// A mouse message from the window's loop. Returns whether it was a button's.
@@ -1760,7 +1814,12 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     } else if ui == UiMode::None && was_ui {
         SWALLOWED.store(physical, Relaxed);
         forget_buttons();
+        if !MENU_OPEN.load(Relaxed) && !USER_UNLOCKED.load(Relaxed) {
+            crate::mouselook::mark_clip_dirty();
+            larp_gpu::recover_foreground_if_ours_current();
+        }
     }
+    reconcile_latched_buttons(physical);
     let swallowed = SWALLOWED.fetch_and(physical, Relaxed) & physical;
     let ui_pad = super::menumouse::pad(ui, physical);
     let now = Instant::now();
@@ -2055,6 +2114,14 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     if !enabled() {
         return None;
     }
+    // Always process button-up releases before capture/rebind/UI gates so a click started before
+    // F10/map/rebind cannot stay latched indefinitely (#671).
+    if matches!(
+        message,
+        wm::WM_LBUTTONUP | wm::WM_RBUTTONUP | wm::WM_MBUTTONUP | wm::WM_XBUTTONUP
+    ) {
+        note_button(message, wparam);
+    }
     // Capture Mouse1..Mouse5 clicks while `F10 -> Controls` is listening for a rebind.
     if REBIND_CAPTURING.load(Acquire) {
         let mvk = match message {
@@ -2099,6 +2166,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                 return Some(1);
             }
             wm::WM_KILLFOCUS => forget_buttons(),
+            wm::WM_ACTIVATE if (wparam & 0xFFFF) == wm::WA_INACTIVE as usize => forget_buttons(),
             _ => {
                 super::menumouse::window_message(ui, hwnd, message, wparam, lparam);
             }
@@ -2144,6 +2212,11 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         }
         wm::WM_MOUSEWHEEL => wheel_scroll(hwnd, i32::from((wparam >> 16) as u16 as i16)),
         wm::WM_KILLFOCUS => {
+            forget_buttons();
+            crate::mouselook::clear_motion();
+            crate::native_actions::clear_wheel();
+        }
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) == wm::WA_INACTIVE as usize => {
             forget_buttons();
             crate::mouselook::clear_motion();
             crate::native_actions::clear_wheel();
@@ -2760,5 +2833,26 @@ mod tests {
             .find(|(k, _)| *k == larp_core::pad::PadControl::A)
             .map(|(_, v)| v)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn mnk_hid_button_up_unconditional_and_reconcile_two_phase() {
+        forget_buttons();
+        assert!(note_button(wm::WM_LBUTTONDOWN, 0));
+        assert!(note_button(wm::WM_RBUTTONDOWN, 0));
+        assert!(latched(1));
+        assert!(latched(2));
+
+        // Raw HID button-up unlatches unconditionally.
+        note_raw_button_up(0x0002); // RI_MOUSE_BUTTON_1_UP
+        assert!(!latched(1));
+        assert!(latched(2));
+
+        // 2-poll physical reconciliation tolerates a single missed poll, drops on 2nd consecutive release.
+        reconcile_latched_buttons(0);
+        assert!(latched(2));
+        reconcile_latched_buttons(0);
+        assert!(!latched(2));
+        forget_buttons();
     }
 }

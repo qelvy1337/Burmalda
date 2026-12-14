@@ -288,8 +288,17 @@ fn ours(target: Target, value: Option<f64>) {
                 other => other,
             };
             larp_gpu::dlss::ask_upscaler(mapped);
+            if mapped == Some(larp_gpu::dlss::OWN) {
+                larp_gpu::dlssfg::ask(0);
+            }
         }
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => {
+            let mut scale = value.unwrap_or(0.5);
+            if larp_gpu::console::current() == larp_gpu::console::Console::SeriesS && scale >= 0.98 {
+                scale = 2.0 / 3.0;
+            }
+            larp_gpu::dlss::ask_scale(scale);
+        }
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
@@ -393,6 +402,7 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    let series_s = larp_gpu::console::current() == larp_gpu::console::Console::SeriesS;
     for e in file.entries() {
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
@@ -417,7 +427,16 @@ pub fn load(path: PathBuf) {
             continue;
         }
         match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
+            Some(mut pick) => {
+                if series_s
+                    && o.def.key == "upscaler_mode"
+                    && pick.is_some_and(|i| o.def.choices[i].value >= 0.98)
+                {
+                    tracing::warn!("settings: upscaler_mode = native is unsupported on Series S; clamping to quality");
+                    pick = parse(o.def, "quality").flatten();
+                }
+                o.wanted = pick;
+            }
             None => tracing::warn!(
                 "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
                 path.display(),
@@ -482,6 +501,13 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let (ew, eh) = opts
+        .iter()
+        .find(|o| matches!(o.def.target, Target::OutputSize { .. }))
+        .and_then(|o| o.env.as_ref().map(|(_, v)| size_of(*v)))
+        .or(auto_resolution)
+        .unwrap_or_else(|| console_default_output(series_s));
+    larp_gpu::cardmem::set_output_size(ew, eh);
     *state() = Some(State {
         path,
         file,
@@ -575,6 +601,46 @@ fn detect_monitor_output_resolution() -> (u32, u32) {
         "resolution: auto-detected primary monitor output size"
     );
     mapped
+}
+
+fn console_default_output(series_s: bool) -> (u32, u32) {
+    if series_s { (1920, 1080) } else { (3840, 2160) }
+}
+
+/// Active output size `(w, h)` resolved from env/INI, monitor auto-detection, or console default (`#658`).
+pub fn effective_output_size() -> (u32, u32) {
+    {
+        let run = RUN_OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+        if run.size.0 > 0 && run.size.1 > 0 {
+            return run.size;
+        }
+    }
+    output_size().unwrap_or_else(|| {
+        console_default_output(larp_gpu::console::current() == larp_gpu::console::Console::SeriesS)
+    })
+}
+
+/// Rejects NaN/Inf and out-of-range console CVar values while never downgrading valid Series X tiers (`U6`).
+pub(crate) fn clamp_cvar_bounds(key: &str, v: f64) -> Option<f64> {
+    if !v.is_finite() {
+        return None;
+    }
+    match key {
+        "resolution" => {
+            let (w, h) = size_of(v);
+            ((320..=7680).contains(&w) && (240..=4320).contains(&h)).then_some(v)
+        }
+        "upscaler_mode" => Some(v.clamp(0.33, 1.0)),
+        "lod_scale" | "grass_lod" => Some(v.clamp(0.1, 4.0)),
+        "small_cull_threshold" => Some(v.clamp(0.0, 4.0)),
+        "directional_screen_space_shadow_quality"
+        | "world_height_shadow_quality"
+        | "decoration_resolution_shift" => Some(v.clamp(0.0, 3.0)),
+        "lens_flares_screen_res_div_exponent" => Some(v.clamp(0.0, 4.0)),
+        "draw_scale" => Some(v.clamp(0.20, 1.50)),
+        "crowd_density" | "traffic_density" => Some(v.clamp(0.0, 1.50)),
+        _ => Some(v),
+    }
 }
 
 /// The output size this run asks for (the environment's or auto-detected
@@ -898,8 +964,11 @@ pub unsafe fn applying(block: *mut u8) {
                 if first {
                     o.title = Some(was);
                 }
+                let Some(clamped) = clamp_cvar_bounds(o.def.key, v) else {
+                    continue;
+                };
                 // SAFETY: as above, and writable (the caller).
-                unsafe { put(block, o.def.target, v) };
+                unsafe { put(block, o.def.target, clamped) };
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
@@ -1075,6 +1144,9 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
             if let Some(f) = ON_OUTPUT.get() {
                 f(run.0, run.1);
             }
+            if run.0 > 0 && run.1 > 0 {
+                larp_gpu::cardmem::set_output_size(run.0, run.1);
+            }
         }
         match *run {
             (0, _) | (_, 0) => {}
@@ -1162,7 +1234,8 @@ pub unsafe fn asking(manager: usize) {
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
         } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(raw_v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = clamp_cvar_bounds(o.def.key, raw_v)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1368,5 +1441,26 @@ mod tests {
         assert_eq!(map_monitor_to_output(1920, 1080, true, false), (1920, 1080));
         // Tiny/portrait fallback stays safe
         assert_eq!(map_monitor_to_output(1080, 1920, false, false), (1920, 1080));
+    }
+
+    #[test]
+    fn stock_4k_resolves_nonzero_for_vram_guards() {
+        assert_eq!(console_default_output(false), (3840, 2160));
+        assert_eq!(console_default_output(true), (1920, 1080));
+        let (w, h) = effective_output_size();
+        assert!(w > 0 && h > 0, "effective_output_size must stay non-zero even before load");
+    }
+
+    #[test]
+    fn clamp_cvar_bounds_preserves_series_x_and_rejects_nan() {
+        assert_eq!(clamp_cvar_bounds("lod_scale", f64::NAN), None);
+        assert_eq!(clamp_cvar_bounds("lod_scale", f64::INFINITY), None);
+        assert_eq!(clamp_cvar_bounds("upscaler_mode", 0.33), Some(0.33));
+        assert_eq!(clamp_cvar_bounds("upscaler_mode", 0.01), Some(0.33));
+        assert_eq!(clamp_cvar_bounds("upscaler_mode", 1.5), Some(1.0));
+        assert_eq!(clamp_cvar_bounds("directional_screen_space_shadow_quality", 3.0), Some(3.0));
+        assert_eq!(clamp_cvar_bounds("directional_screen_space_shadow_quality", 9.0), Some(3.0));
+        assert_eq!(clamp_cvar_bounds("resolution", size(1920, 1080)), Some(size(1920, 1080)));
+        assert_eq!(clamp_cvar_bounds("resolution", size(160, 120)), None);
     }
 }

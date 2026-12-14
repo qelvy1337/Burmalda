@@ -678,6 +678,16 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// `#6200` threshold (`512 KiB`) for non-blocking early copy-queue flush.
+pub(crate) const EARLY_FLUSH_BYTES: u64 = 512 << 10;
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Approximate buffered/queued heap upload bytes awaiting copy-queue drain.
+#[inline]
+pub(crate) fn queued_bytes() -> u64 {
+    QUEUED_BYTES.load(Ordering::Relaxed)
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -934,6 +944,7 @@ impl Feed {
                 scratch_off: scratch_off as u32,
                 len: byte_len as u32,
             });
+            QUEUED_BYTES.fetch_add(byte_len as u64, Ordering::Relaxed);
             if self.pending_small.len() == 1 {
                 QUEUED.store(true, Ordering::Release);
             }
@@ -971,6 +982,7 @@ impl Feed {
             self.push_queued(piece, at, len);
             data
         };
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
         // With the check: take into the model first, then upload memory.
         // A queued snapshot remains private until send takes the feed lock.
         #[cfg(feature = "diagnostics")]
@@ -1407,6 +1419,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         len: byte_len as u16,
                         shard: index as u8,
                     });
+                    QUEUED_BYTES.fetch_add(byte_len as u64, Ordering::Relaxed);
                     s.counts[2 * event as usize] += 1;
                     s.counts[2 * event as usize + 1] += byte_len as u64;
                     i += 1;
@@ -1436,6 +1449,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                         if !merged {
                             s.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
                         }
+                        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
                         pending[n] = Some(Pending { src: a, dst: data, len: byte_len, writer: &writing[generation] });
                         n += 1;
                         i += 1;
@@ -1467,6 +1481,9 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                 }
             }
         }
+    }
+    if queued_bytes() >= EARLY_FLUSH_BYTES {
+        crate::host::try_flush_copies_early();
     }
     true
 }
@@ -3013,6 +3030,8 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         }
     };
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
+    let pending_left: u64 = guard.pending_small.iter().map(|w| u64::from(w.len)).sum();
+    QUEUED_BYTES.store(pending_left, Ordering::Release);
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
@@ -3186,6 +3205,199 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         }
     }
     SPARE.set(queued);
+}
+
+/// `#6200` non-blocking early copy-queue drain: returns `false` without waiting
+/// if `FEED`, `SUBMIT_COALESCE`, any `Shard` lock, or any active copy writer is
+/// busy, or if `Feed::flush_pending` would need a fresh upload buffer allocation.
+pub(crate) fn try_drain_early(
+    next_sub: u64,
+    copy_fence_val: u64,
+    send: impl FnOnce(&[CopyUp<&ID3D12Resource>]),
+) -> bool {
+    if !QUEUED.load(Ordering::Acquire) {
+        return false;
+    }
+    let Ok(mut guard) = FEED.try_lock() else {
+        return false;
+    };
+    let Ok(mut sc) = SUBMIT_COALESCE.try_lock() else {
+        return false;
+    };
+    let mut made: Option<Made> = None;
+    if !guard.pending_small.is_empty() && guard.flush_pending(&mut made).is_err() {
+        return false;
+    }
+    let shards = shards();
+    let mut held_shards = Vec::with_capacity(shards.len());
+    for m in shards {
+        let Ok(s) = m.try_lock() else {
+            return false;
+        };
+        held_shards.push(s);
+    }
+    let writer_busy = WRITING[0].load(Ordering::Acquire) != 0
+        || WRITING[1].load(Ordering::Acquire) != 0
+        || SHARD_WRITING
+            .iter()
+            .any(|w| w.0[0].load(Ordering::Acquire) != 0 || w.0[1].load(Ordering::Acquire) != 0);
+    if writer_busy {
+        return false;
+    }
+
+    let mut queued = Vec::new();
+    std::mem::swap(&mut queued, &mut guard.queued);
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, next_sub));
+
+    if sc.scratch_pool.len() < held_shards.len() {
+        sc.scratch_pool.resize_with(held_shards.len(), Vec::new);
+    }
+    sc.writes.clear();
+    let mut small_min = u64::MAX;
+    let mut small_max = 0u64;
+    let mut queues = Vec::with_capacity(held_shards.len());
+    for (idx, s) in held_shards.iter_mut().enumerate() {
+        if !s.queued.is_empty() {
+            let q = std::mem::take(&mut s.queued);
+            take_queued_pieces(&q, |x| (x.arena, x.pieces), |arena| s.staging.taken(arena, next_sub));
+            queues.push(q);
+        }
+        if !s.pending_small.is_empty() {
+            std::mem::swap(&mut s.scratch, &mut sc.scratch_pool[idx]);
+            s.scratch.clear();
+            sc.writes.extend(s.pending_small.drain(..));
+            small_min = small_min.min(s.pending_min_at);
+            small_max = small_max.max(s.pending_max_end);
+            s.pending_min_at = u64::MAX;
+            s.pending_max_end = 0;
+        }
+    }
+    drop(held_shards);
+    merge_in_seq(&mut queued, queues, |q| q.seq);
+
+    QUEUED.store(false, Ordering::Release);
+    QUEUED_BYTES.store(0, Ordering::Release);
+
+    let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
+        let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
+        (heap.start, heap.shadow.buffer.clone())
+    });
+    drop(guard);
+    let Some((heap_start, buffer)) = heap_info else {
+        return false;
+    };
+
+    if !sc.writes.is_empty() {
+        let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
+        if sc.cards_own_gen != own_gen {
+            sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
+            sc.cards_own_gen = own_gen;
+        }
+        let SubmitCoalescer {
+            staging,
+            writes,
+            overlap_writes,
+            scratch_pool,
+            blocks,
+            block_buf,
+            skip_ranges,
+            conflict_seqs,
+            cards_own,
+            ..
+        } = &mut *sc;
+        let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
+        let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
+        partition_overlapping_small_writes(&queued, writes, small_min, small_max, overlap_writes, conflict_seqs);
+        if !writes.is_empty() {
+            let barriers: &[(usize, usize)] = if max_gap == 0 || (queued.is_empty() && overlap_writes.is_empty()) {
+                cards_own_slice
+            } else {
+                build_skip_ranges(cards_own_slice, heap_start, &queued, overlap_writes, skip_ranges);
+                skip_ranges.as_slice()
+            };
+            flush_sharded_batch(
+                writes,
+                scratch_pool,
+                heap_start,
+                barriers,
+                max_gap,
+                next_sub,
+                staging,
+                blocks,
+                block_buf,
+                &mut queued,
+                &mut made,
+            );
+        }
+        if !overlap_writes.is_empty() {
+            overlap_writes.sort_unstable_by_key(|w| w.seq);
+            let mut cursor = 0usize;
+            for &boundary in conflict_seqs.iter() {
+                let split = cursor + overlap_writes[cursor..].partition_point(|w| w.seq < boundary);
+                if split > cursor {
+                    flush_sharded_batch(
+                        &mut overlap_writes[cursor..split],
+                        scratch_pool,
+                        heap_start,
+                        cards_own_slice,
+                        0,
+                        next_sub,
+                        staging,
+                        blocks,
+                        block_buf,
+                        &mut queued,
+                        &mut made,
+                    );
+                }
+                cursor = split;
+            }
+            if cursor < overlap_writes.len() {
+                flush_sharded_batch(
+                    &mut overlap_writes[cursor..],
+                    scratch_pool,
+                    heap_start,
+                    cards_own_slice,
+                    0,
+                    next_sub,
+                    staging,
+                    blocks,
+                    block_buf,
+                    &mut queued,
+                    &mut made,
+                );
+            }
+            queued.sort_unstable_by_key(|q| q.seq);
+            overlap_writes.clear();
+        }
+        writes.clear();
+        for buf in scratch_pool.iter_mut() {
+            buf.clear();
+        }
+        conflict_seqs.clear();
+    }
+    drop(sc);
+    drop(made);
+    if queued.is_empty() {
+        return false;
+    }
+    let copies: Vec<_> = queued
+        .iter()
+        .map(|q| CopyUp {
+            class: CopyClass::Heap,
+            to: &buffer,
+            from: &q.buffer,
+            offset: q.offset,
+            at: q.at,
+            len: q.len,
+        })
+        .collect();
+    send(&copies);
+    for q in queued.drain(..) {
+        if q.arena.is_none() {
+            crate::host::retire_copy_buffer(copy_fence_val, q.buffer);
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -4196,5 +4408,15 @@ mod tests {
             actual[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn early_flush_threshold_and_queued_bytes_tracking() {
+        assert_eq!(EARLY_FLUSH_BYTES, 512 << 10);
+        let prev = QUEUED_BYTES.swap(0, Ordering::AcqRel);
+        assert_eq!(queued_bytes(), 0);
+        QUEUED_BYTES.fetch_add(EARLY_FLUSH_BYTES, Ordering::Relaxed);
+        assert_eq!(queued_bytes(), 512 << 10);
+        QUEUED_BYTES.store(prev, Ordering::Release);
     }
 }

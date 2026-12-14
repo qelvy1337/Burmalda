@@ -3,7 +3,23 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::Direct3D12::*;
+
+fn sec_bias_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SAMPLER_SEC_BIAS").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+fn sanitize_bias(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
 
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,6 +93,8 @@ impl Fields {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    let raw_bias = sanitize_bias(f(11)) + if sec_bias_enabled() { sanitize_bias(f(12)) } else { 0.0 };
+    let bias = raw_bias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
     Fields {
         mag: words[1],
         min: words[2],
@@ -85,7 +103,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias,
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -95,7 +113,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 
 #[cfg(test)]
 mod tests {
-    use super::console;
+    use super::*;
 
     #[test]
     fn console_decoder_preserves_raw_mip_lod_bias() {
@@ -108,5 +126,28 @@ mod tests {
         words[16] = 1;
         let desc = console(&words);
         assert_eq!(desc.MipLODBias, -0.75);
+    }
+
+    #[test]
+    fn console_word11_and_sec_bias_without_min_af() {
+        let mut words = [0u32; 27];
+        words[1] = 3; // aniso mag
+        words[2] = 3; // aniso min
+        words[3] = 2; // linear mips
+        words[10] = 8.0f32.to_bits();
+        words[11] = (-0.5f32).to_bits();
+        words[12] = (-0.25f32).to_bits();
+        words[13] = 2; // low anisotropy preserved (no min-AF floor)
+        let desc = console(&words);
+        assert_eq!(desc.MipLODBias, -0.75);
+        assert_eq!(desc.MaxAnisotropy, 2);
+
+        words[11] = (-20.0f32).to_bits();
+        words[12] = 0.0f32.to_bits();
+        assert_eq!(console(&words).MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
+
+        words[11] = (-0.5f32).to_bits();
+        words[12] = f32::NAN.to_bits();
+        assert_eq!(console(&words).MipLODBias, -0.5);
     }
 }

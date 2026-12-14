@@ -477,7 +477,10 @@ impl FrameSet {
 
 impl Drop for FrameSet {
     /// The set ends: its slots answer no more (their owners cleared), and
-    /// only then do they wait, with its views and resources ([`retire`]).
+    /// only then do they wait, with its views and resources. Uses push-only
+    /// [`retire_push_only`] so dropping a `FrameSet` during `changed()`
+    /// while `shadow::BUFFERS.write()` is held never drains `ORDER.ready()`
+    /// or executes COM drops synchronously under lock (C8 / #6491).
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
         SETS[0].fetch_sub(1, Relaxed);
@@ -486,7 +489,7 @@ impl Drop for FrameSet {
                 heap.owner[slot as usize].store(0, Release);
             }
         }
-        retire(Ended::Set(inner));
+        retire_push_only(Ended::Set(inner));
     }
 }
 
@@ -505,6 +508,8 @@ pub(crate) struct Framed {
     resolved: Option<Resolved>,
     /// As [`Kept::is_texture`].
     is_texture: bool,
+    /// Captured at staging while the resource pointer is pinned (`#5145`).
+    is_buffer: bool,
     #[cfg(feature = "diagnostics")]
     why: u8,
 }
@@ -564,6 +569,12 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
+            // Write null descriptors and zero shifts BEFORE returning slots to `heap.free`
+            // and BEFORE dropping `framed` so newly-allocated slots never inherit stale GPU views (#5145).
+            for f in &framed {
+                super::host::null_for_detached(&f.view, f.is_buffer, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), heap.base + f.slot, 0);
+            }
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
@@ -575,6 +586,18 @@ impl Drop for Ended {
             crate::host::retire(resource);
         }
     }
+}
+
+/// Push-only enqueue into `ORDER.ended` for `FrameSet::drop` so `ORDER.ready()`
+/// never drops old sets/resources synchronously under caller locks (such as `shadow::BUFFERS.write()`).
+fn retire_push_only(ended: Ended) {
+    let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let stamp = order.serial;
+    count(match ended {
+        Ended::Kept(_) => N::EndedViews,
+        Ended::Set(_) => N::EndedSets,
+    });
+    order.ended.push_back((stamp, ended));
 }
 
 /// `ended`, which answers no more to any look begun from now on (the
@@ -1947,61 +1970,68 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
     }
-    let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
-    let shared = shared.get_or_insert_with(Map::default);
-    if let Some(found) = shared.get(&key) {
-        // (A change that met its range said so on it, [`changed`].)
-        if !found.met.load(Acquire) {
-            touch(&found.used, now);
-            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+    let mut to_retire: Vec<Ended> = Vec::new();
+    let result = {
+        let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
+        let shared = shared.get_or_insert_with(Map::default);
+        if let Some(found) = shared.get(&key) {
+            // (A change that met its range said so on it, [`changed`].)
+            if !found.met.load(Acquire) {
+                touch(&found.used, now);
+                return Got::Staged(Taken::kept(found, Found::Fallback, false));
+            }
+            // Out of its map and its index, it ends.
+            let stale = shared.remove(&key);
+            let ranged = unranged(key);
+            drop(ranged);
+            if let Some(stale) = stale {
+                to_retire.push(Ended::Kept(stale));
+            }
+            count(N::Stale);
         }
-        // Out of its map and its index, it ends.
-        let stale = shared.remove(&key);
-        let ranged = unranged(key);
-        if let Some(stale) = stale {
-            retire(Ended::Kept(stale));
+        if !make {
+            Err(Got::Gone)
+        } else if let Some(view) = view_pinned(i, generation) {
+            match make_kept(view, key) {
+                Ok(kept) => {
+                    if let Some((start, end)) = kept.range {
+                        let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+                        if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
+                            drop(ranged);
+                            moved_now();
+                            count(N::MetWhileMade);
+                            to_retire.push(Ended::Kept(kept.clone()));
+                            Ok(Got::Staged(Taken::kept(&kept, Found::Fallback, true)))
+                        } else {
+                            let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
+                            drop(ranged);
+                            if let Some(was) = was {
+                                to_retire.push(Ended::Kept(was));
+                            }
+                            kept.used.store(now, Relaxed);
+                            if let Some(was) = shared.insert(key, kept.clone()) {
+                                to_retire.push(Ended::Kept(was));
+                            }
+                            Ok(Got::Staged(Taken::kept(&kept, Found::Fallback, true)))
+                        }
+                    } else {
+                        kept.used.store(now, Relaxed);
+                        if let Some(was) = shared.insert(key, kept.clone()) {
+                            to_retire.push(Ended::Kept(was));
+                        }
+                        Ok(Got::Staged(Taken::kept(&kept, Found::Fallback, true)))
+                    }
+                }
+                Err(got) => Err(got),
+            }
+        } else {
+            count(N::Gone);
+            Err(Got::Gone)
         }
-        drop(ranged);
-        count(N::Stale);
-    }
-    if !make {
-        return Got::Gone;
-    }
-    let Some(view) = view_pinned(i, generation) else {
-        count(N::Gone);
-        return Got::Gone;
     };
-    match make_kept(view, key) {
-        Ok(kept) => {
-            if let Some((start, end)) = kept.range {
-                let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
-                // A change told while it was made (after the stamp) that
-                // meets it: this bind uses it, no other finds it, and it
-                // ends now, counted as moved ([`MOVED`]: the list that takes
-                // its word is taken again at its next bind). (A change told
-                // after this look finds it in `ranged` and says so on it.)
-                if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
-                    moved_now();
-                    count(N::MetWhileMade);
-                    retire(Ended::Kept(kept.clone()));
-                    return Got::Staged(Taken::kept(&kept, Found::Fallback, true));
-                }
-                // (One left in the index under the record's words is in no
-                // map: no look finds it.)
-                let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
-                drop(ranged);
-                if let Some(was) = was {
-                    retire(Ended::Kept(was));
-                }
-            }
-            kept.used.store(now, Relaxed);
-            // (None is there: the map was found without one, under its lock.)
-            if let Some(was) = shared.insert(key, kept.clone()) {
-                retire(Ended::Kept(was));
-            }
-            Got::Staged(Taken::kept(&kept, Found::Fallback, true))
-        }
-        Err(got) => got,
+    retire_all(to_retire);
+    match result {
+        Ok(got) | Err(got) => got,
     }
 }
 
@@ -2284,6 +2314,7 @@ impl Mine {
         }
         let framed = Framed {
             is_texture: super::host::is_texture_view(&view),
+            is_buffer: super::host::is_buffer_view(&view),
             view,
             slot,
             index: heap.base + slot,
@@ -2480,7 +2511,12 @@ pub(crate) fn sweep() {
         ended.extend(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
     }
+    let had_ended = !ended.is_empty();
     retire_all(ended);
+    if !had_ended {
+        let ready = ORDER.lock().unwrap_or_else(|e| e.into_inner()).ready();
+        drop(ready);
+    }
     // Threads that make views of per-frame memory no more: their sets end.
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for mine in mines {
@@ -2489,6 +2525,42 @@ pub(crate) fn sweep() {
             mine.next_set(frame);
         }
     }
+}
+
+/// Non-blocking snapshot of staged-view descriptor state for `LARP_DRIFT_DIAG`:
+/// `[live, oldest_age, ended, open_sets, ranged, shared, named]`.
+pub(crate) fn drift_snapshot() -> [usize; 7] {
+    let (live, oldest_age, ended) = match ORDER.try_lock() {
+        Ok(o) => {
+            let age = o.live.first().map_or(0, |&oldest| o.serial.saturating_sub(oldest) as usize);
+            (o.live.len(), age, o.ended.len())
+        }
+        Err(_) => (0, 0, 0),
+    };
+    let open_sets = OPEN_SETS
+        .try_lock()
+        .map_or(0, |o| o.iter().filter(|w| w.strong_count() > 0).count());
+    let ranged = RANGED.try_lock().ok().and_then(|g| g.as_ref().map(|r| r.by_id.len())).unwrap_or(0)
+        + RANGED_ENTRIES
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.by_id.len()))
+            .unwrap_or(0)
+        + RANGED_PLACED
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.by_id.len()))
+            .unwrap_or(0);
+    let shared: usize = SHARED
+        .iter()
+        .map(|s| s.try_read().ok().and_then(|g| g.as_ref().map(HashMap::len)).unwrap_or(0))
+        .sum();
+    let named = NAMED
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|n| n.by_record.len()))
+        .unwrap_or(0);
+    [live, oldest_age, ended, open_sets, ranged, shared, named]
 }
 
 /// What [`carry`] made of a placed buffer view named whole in its record,

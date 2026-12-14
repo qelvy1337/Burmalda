@@ -1286,9 +1286,9 @@ impl HostHeap {
     }
 
     /// The GPU address of the table of element strides by title slot (view
-    /// heaps).
+    /// heaps), falling back to a shared zeroed page if allocation fails.
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides.as_ref().map(|s| s.1).or_else(crate::shadow::heap_table_zeros)
     }
 
     /// The GPU address of the table of raw view shifts by host slot (view
@@ -1596,7 +1596,11 @@ impl HostHeap {
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
     /// kind `view` is.
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
-        null_for(view, self.cpu(index));
+        if self.sampler {
+            self.null_sampler(index);
+        } else {
+            null_for(view, self.cpu(index));
+        }
         self.set_shift(index, 0);
     }
 
@@ -1672,6 +1676,44 @@ impl HostHeap {
                 crate::host::retire(old);
             }
         }
+    }
+
+    /// Nullifies any title descriptor slot whose kept host resource is pinned to
+    /// one of `retired_heaps` (`poolheap::heap_ptr_of`), retiring the displaced
+    /// resource via `crate::host::retire` so in-flight GPU work stays safe.
+    pub(crate) fn retire_pool_heaps(&self, retired_heaps: &[usize]) -> usize {
+        if self.sampler || retired_heaps.is_empty() {
+            return 0;
+        }
+        let mut cleared = 0usize;
+        for index in 0..self.count {
+            let matched = self.kept.get(index as usize).is_some_and(|slot| {
+                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .and_then(crate::poolheap::heap_ptr_of)
+                    .is_some_and(|ptr| retired_heaps.contains(&ptr))
+            });
+            if !matched {
+                continue;
+            }
+            // Respect strict lock ordering: `made` before `kept` (inside `make_null`).
+            let mut made = self.made.lock(index);
+            let still_matched = self.kept.get(index as usize).is_some_and(|slot| {
+                let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .and_then(crate::poolheap::heap_ptr_of)
+                    .is_some_and(|ptr| retired_heaps.contains(&ptr))
+            });
+            if still_matched {
+                made.set(0);
+                self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                self.make_null(index);
+                cleared += 1;
+            }
+        }
+        cleared
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -4042,10 +4084,111 @@ pub(super) fn is_buffer_view(view: &View) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NullKind {
+    Float,
+    Uint,
+    Raw,
+}
+
+fn is_float_norm_depth_or_typeless(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32B32_TYPELESS
+            | DXGI_FORMAT_R32G32B32_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R32G32_TYPELESS
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R10G10B10A2_TYPELESS
+            | DXGI_FORMAT_R10G10B10A2_UNORM
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R8G8B8A8_TYPELESS
+            | DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_R16G16_TYPELESS
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R24G8_TYPELESS
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_D16_UNORM
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+    )
+}
+
+fn null_uav_format(format: Option<DXGI_FORMAT>) -> DXGI_FORMAT {
+    match format {
+        Some(f) if is_float_norm_depth_or_typeless(f) => DXGI_FORMAT_R32_FLOAT,
+        _ => DXGI_FORMAT_R32_UINT,
+    }
+}
+
+fn classify_null_uav(format: Option<DXGI_FORMAT>, raw_buffer: bool) -> (NullKind, DXGI_FORMAT) {
+    if raw_buffer {
+        (NullKind::Raw, DXGI_FORMAT_R32_TYPELESS)
+    } else {
+        let fmt = null_uav_format(format);
+        let kind = if fmt == DXGI_FORMAT_R32_FLOAT { NullKind::Float } else { NullKind::Uint };
+        (kind, fmt)
+    }
+}
+
+fn detached_unordered_info(view: &View) -> (Option<DXGI_FORMAT>, bool) {
+    match view {
+        View::Unordered(_, _, Some(d)) => {
+            let fmt = (d[0] != 0).then(|| DXGI_FORMAT(crate::resource::pc_format(d[0]) as i32));
+            let raw = d[1] == 1 && (d[7] & 1 != 0);
+            (fmt, raw)
+        }
+        View::Placed(true, resource, d) => {
+            let raw_f = if d[0] != 0 { d[0] } else { resource[8] };
+            let fmt = (raw_f != 0).then(|| DXGI_FORMAT(crate::resource::pc_format(raw_f) as i32));
+            let raw = resource[0] == 1 && (d[7] & 1 != 0);
+            (fmt, raw)
+        }
+        _ => (None, false),
+    }
+}
+
 /// Pointer-free variant of [`null_for`] that uses precomputed `is_buffer`
 /// and never dereferences resource pointers inside `view`.
 pub(super) fn null_for_detached(view: &View, is_buffer: bool, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    null_for_detached_with(view, is_buffer, None, at);
+}
+
+fn null_for_detached_with(
+    view: &View,
+    is_buffer: bool,
+    fallback_fmt: Option<DXGI_FORMAT>,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
     let Some(host) = host() else { return };
+    let (fmt_opt, raw_buf) = detached_unordered_info(view);
+    let (kind, uav_fmt) = classify_null_uav(fmt_opt.or(fallback_fmt), is_buffer && raw_buf);
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(_, _, desc) => (is_buffer, desc.map(|d| d[1])),
@@ -4068,16 +4211,28 @@ pub(super) fn null_for_detached(view: &View, is_buffer: bool, at: D3D12_CPU_DESC
             unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
             return crate::shows::wrote(at, None, "null");
         }
+        // `#3196`: never write a sampler descriptor into a CBV/SRV/UAV view heap.
+        View::Sampler(_) | View::ConsoleSampler(_) => return null_view(at),
         _ => return null_view(at),
     };
     let desc = if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
+            Format: uav_fmt,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: if kind == NullKind::Raw {
+                        D3D12_BUFFER_UAV_FLAG_RAW
+                    } else {
+                        D3D12_BUFFER_UAV_FLAG_NONE
+                    },
+                    ..Default::default()
+                },
+            },
         }
     } else {
-        null_uav_desc(dimension)
+        null_uav_desc(dimension, if kind == NullKind::Float { DXGI_FORMAT_R32_FLOAT } else { DXGI_FORMAT_R32_UINT })
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -4095,16 +4250,22 @@ pub(super) fn null_for_detached(view: &View, is_buffer: bool, at: D3D12_CPU_DESC
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    null_for_detached(view, is_buffer_view(view), at);
+    let fallback_fmt = match view {
+        View::Unordered(r, _, None) if *r != 0 => {
+            crate::resource::pc_format_of(*r as crate::object::This).map(|f| DXGI_FORMAT(f as i32))
+        }
+        _ => None,
+    };
+    null_for_detached_with(view, is_buffer_view(view), fallback_fmt, at);
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
 /// field, CS_CopyWindFieldBeforeUpdateWithSmooth).
-fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+fn null_uav_desc(dimension: Option<u32>, format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };
@@ -4360,5 +4521,29 @@ mod tests {
         apply(7, false, By::HeapPass);
         assert!(!buffers.lock().unwrap().contains(&7));
         assert!(!changed.lock().unwrap().contains(&7));
+    }
+
+    #[test]
+    fn null_uav_format_maps_float_uint_and_raw_buffer() {
+        assert_eq!(null_uav_format(Some(DXGI_FORMAT_R16G16B16A16_FLOAT)), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(null_uav_format(Some(DXGI_FORMAT_R8G8B8A8_UNORM)), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(null_uav_format(Some(DXGI_FORMAT_R32_TYPELESS)), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(null_uav_format(Some(DXGI_FORMAT_R32_UINT)), DXGI_FORMAT_R32_UINT);
+        assert_eq!(null_uav_format(Some(DXGI_FORMAT_R16_SINT)), DXGI_FORMAT_R32_UINT);
+        assert_eq!(null_uav_format(None), DXGI_FORMAT_R32_UINT);
+
+        assert_eq!(classify_null_uav(Some(DXGI_FORMAT_R11G11B10_FLOAT), false), (NullKind::Float, DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(classify_null_uav(Some(DXGI_FORMAT_R32_UINT), false), (NullKind::Uint, DXGI_FORMAT_R32_UINT));
+        assert_eq!(classify_null_uav(Some(DXGI_FORMAT_R32_UINT), true), (NullKind::Raw, DXGI_FORMAT_R32_TYPELESS));
+    }
+
+    #[test]
+    fn sampler_in_view_heap_uses_null_view_not_sampler_3196() {
+        let sampler = View::Sampler([0u32; 13]);
+        assert!(!is_buffer_view(&sampler));
+        assert_eq!(detached_unordered_info(&sampler), (None, false));
+        let desc_tex = null_uav_desc(Some(D3D12_UAV_DIMENSION_TEXTURE3D.0 as u32), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(desc_tex.Format, DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(desc_tex.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
     }
 }

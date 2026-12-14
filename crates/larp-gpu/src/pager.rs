@@ -200,6 +200,36 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// after it has set the budgets and has read the pool's for nothing but
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB. A target at or above the native pool changes nothing.
+const SMALL_ALLOC_MAX: u64 = 256 << 10;
+const SMALL_RESERVE_SPLIT: u64 = 9 << 30;
+const SMALL_RESERVE_LOW: u64 = 64 << 20;
+const SMALL_RESERVE_HIGH: u64 = 128 << 20;
+static SMALL_RESERVE: AtomicU64 = AtomicU64::new(0);
+
+fn stream_small_reserve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_STREAM_SMALL_RESERVE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Computes the reserve carved strictly inside the lowered streaming budget
+/// (`#4097`) so small `<= 256 KiB` metadata/descriptor allocations succeed
+/// without piercing total VRAM budgets.
+fn small_reserve_bytes(physical: u64, lowered: u64) -> u64 {
+    if lowered == 0 || !stream_small_reserve() {
+        return 0;
+    }
+    let base = if physical < SMALL_RESERVE_SPLIT { SMALL_RESERVE_LOW } else { SMALL_RESERVE_HIGH };
+    base.min(lowered / 4) & !0xFFFF
+}
+
+/// Lowers the streaming pool's category budgets so they match
+/// [`auto_category_target`] or `--stream-budget`, before the title opens the
+/// pager's arena. Must run under init pause after the title's own init wrote
+/// `t.budget` and the ten category counts.
 fn lower_categories() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
@@ -207,12 +237,14 @@ fn lower_categories() {
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     let asked = auto_category_target(asked, process, physical);
     if asked == 0 {
+        SMALL_RESERVE.store(0, Relaxed);
         return;
     }
     let t = title();
     // SAFETY: init is paused and the title's native pool counter is live.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     if own == 0 || asked >= own {
+        SMALL_RESERVE.store(0, Relaxed);
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
@@ -221,15 +253,22 @@ fn lower_categories() {
         );
         return;
     }
+    let reserve = small_reserve_bytes(physical, asked);
+    SMALL_RESERVE.store(reserve, Relaxed);
+    let scaled_target = asked.saturating_sub(reserve);
     // SAFETY: init is paused in the pager's open, before any hand-out;
     // the resolved counters and ten categories are live title memory.
-    let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
+    let Some(categories) = (unsafe { scale_categories(t, scaled_target) }) else {
+        SMALL_RESERVE.store(0, Relaxed);
+        return;
+    };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
+        "streamed memory: the native total pool stays {} MB; category target {} MB ({}, small-reserve {} MB), category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         source,
+        reserve >> 20,
         mb(0),
         mb(1)
     );
@@ -294,6 +333,21 @@ fn title() -> &'static Title {
     TITLE.get().expect("the allocator is installed before the title runs")
 }
 
+/// Decommits cached resting arena pages held by `kept_bits` when host RAM /
+/// commit headroom trips the `#1162` low-memory floor (`C6`).
+pub(crate) fn decommit_kept_arena() {
+    let mut guard = state();
+    let Some(st) = guard.as_mut() else { return };
+    let freed = st.drain_kept_at();
+    if freed > 0 {
+        tracing::info!(
+            pages = freed,
+            mb = (u64::from(freed) * PAGE as u64) >> 20,
+            "streamed memory: decommitted kept arena pages due to low host RAM/commit headroom"
+        );
+    }
+}
+
 /// The title's lock, held while this lives.
 struct Locked<'a>(&'a Title);
 
@@ -329,9 +383,23 @@ impl Locked<'_> {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
     }
-    /// Checks additional committed bytes, not space reused in a small page.
+    /// Checks additional committed bytes against the active pool budget and
+    /// `#4097` small-allocation reserve: allocations `> 256 KiB` stop at
+    /// `budget - SMALL_RESERVE`, while small `<= 256 KiB` allocations may use
+    /// the full `budget`.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn allows(&self, bytes: u64) -> bool {
-        if self.used().checked_add(bytes).is_some_and(|used| used <= self.budget()) {
+        self.allows_sized(bytes, SMALL_ALLOC_MAX + 1)
+    }
+
+    fn allows_sized(&self, bytes: u64, map_bytes: u64) -> bool {
+        let reserve = if map_bytes > SMALL_ALLOC_MAX {
+            SMALL_RESERVE.load(Relaxed)
+        } else {
+            0
+        };
+        let cap = self.budget().saturating_sub(reserve);
+        if self.used().checked_add(bytes).is_some_and(|used| used <= cap) {
             return true;
         }
         self.starve();
@@ -704,6 +772,41 @@ impl State {
         }
         add(DECOMMITS, 1);
         COMMITTED.fetch_sub(len as u64, Relaxed);
+    }
+
+    fn drain_kept_at(&mut self) -> u32 {
+        if self.kept == 0 {
+            return 0;
+        }
+        let base = self.base;
+        let max_pages = self.pages;
+        let mut freed = 0u32;
+        for (w, word) in self.kept_bits.iter_mut().enumerate() {
+            let bits = std::mem::take(word);
+            if bits == 0 {
+                continue;
+            }
+            let base_p = (w as u32) * 64;
+            let mut b = 0u32;
+            while b < 64 {
+                let shifted = bits >> b;
+                if shifted == 0 {
+                    break;
+                }
+                let tz = shifted.trailing_zeros();
+                b += tz;
+                let ones = (bits >> b).trailing_ones();
+                let start = base_p + b;
+                if start < max_pages {
+                    let count = ones.min(max_pages - start);
+                    Self::decommit_at(base, start, count);
+                    self.kept = self.kept.saturating_sub(count);
+                    freed += count;
+                }
+                b += ones;
+            }
+        }
+        freed
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -1173,9 +1276,11 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8) -> Re
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
+    let mut map_bytes = 0u64;
     let mut blocks = 0u64;
     for i in 0..count {
         let s = size(i);
+        map_bytes = map_bytes.saturating_add(s);
         if s >= BIG {
             let Some(total) = s
                 .checked_add(0xFFFF)
@@ -1188,7 +1293,7 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8) -> Re
             blocks = total;
         }
     }
-    if !t.allows(blocks) {
+    if !t.allows_sized(blocks, map_bytes) {
         return Err(RefusalKind::Budget);
     }
     t.set_used(t.used() + blocks);
@@ -2017,5 +2122,40 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn small_reserve_4097_64_128_split_and_allows_sized() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(small_reserve_bytes(8 * GIB, 2 * GIB), 64 * MIB);
+        assert_eq!(small_reserve_bytes(9 * GIB, 2 * GIB), 128 * MIB);
+        assert_eq!(small_reserve_bytes(12 * GIB, 2 * GIB), 128 * MIB);
+        assert_eq!(small_reserve_bytes(12 * GIB, 0), 0);
+
+        let mut used = (1920 * MIB) as u64;
+        let mut budget = (2048 * MIB) as u64;
+        let mut starved = 0u8;
+        let mut peak = 0u64;
+        let mut cats = [0u64; CATEGORIES];
+        extern "system" fn noop_lock(_: usize) {}
+        let title = Title {
+            lock: 0,
+            lock_fn: noop_lock as usize,
+            unlock_fn: noop_lock as usize,
+            used: (&raw mut used) as usize,
+            budget: (&raw mut budget) as usize,
+            starved: (&raw mut starved) as usize,
+            peak: (&raw mut peak) as usize,
+            categories: cats.as_mut_ptr() as usize,
+        };
+        let prev = SMALL_RESERVE.swap(128 * MIB, Relaxed);
+        let locked = Locked(&title);
+        // Large allocation (> 256 KiB) cannot eat into the 128 MiB reserve.
+        assert!(!locked.allows_sized(512 << 10, 512 << 10));
+        // Small allocation (<= 256 KiB) admits up to full 2048 MiB budget.
+        assert!(locked.allows_sized(64 << 10, 256 << 10));
+        SMALL_RESERVE.store(prev, Relaxed);
     }
 }

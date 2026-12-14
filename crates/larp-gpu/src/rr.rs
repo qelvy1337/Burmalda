@@ -72,6 +72,11 @@ pub(crate) fn ready() -> bool {
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }
 
+/// Whether Ray Reconstruction is genuinely active for this frame (disabled for `PASSTHROUGH`, `FSR`, and `XeSS`).
+pub(crate) fn is_active() -> bool {
+    ready() && crate::dlss::upscaler() == crate::dlss::DLSS
+}
+
 pub fn status() -> String {
     if !crate::dlss::rr_available() {
         return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();
