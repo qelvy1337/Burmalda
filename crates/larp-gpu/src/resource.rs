@@ -3043,17 +3043,23 @@ pub(crate) enum ObjectAt {
 }
 
 /// `desc` (resource description words, of a texture of `mips` levels)
-/// with its levels from `first` on as the whole texture: width and height
-/// halved `first` times (at least 1), `first` fewer levels.
+/// with its levels from `first` on as the whole texture. Each spatial
+/// extent halves down to 1. Array layers (including cube faces) stay fixed.
 pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32; 14] {
-    // SAFETY: 56 bytes in the description's layout.
-    let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    d.width = (d.width >> first.min(63)).max(1);
-    d.height = (d.height >> first.min(31)).max(1);
-    d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
-    let mut out = [0u32; 14];
-    // SAFETY: as above, into 56 bytes.
-    unsafe { out.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
+    // Keep the other words intact, including ResourceDesc's padding. Word 7
+    // packs DepthOrArraySize below MipLevels.
+    let mut out = *desc;
+    let width = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+    let width = (width >> first.min(63)).max(1);
+    out[4] = width as u32;
+    out[5] = (width >> 32) as u32;
+    out[6] = (desc[6] >> first.min(31)).max(1);
+    let mut depth_or_array = desc[7] & 0xffff;
+    if desc[0] == TEXTURE_3D {
+        depth_or_array = (depth_or_array >> first.min(31)).max(1);
+    }
+    let levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX));
+    out[7] = depth_or_array | (levels << 16);
     out
 }
 
@@ -3102,6 +3108,43 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
 /// and so is its host texture once made.
 static PLACED_TEXTURES: std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Read-only diagnostic scan of append-only `PLACED_TEXTURES` entries whose host
+/// resource carries any `retired_ids` alias-pool tag (`try_read`, zero mutation).
+pub(crate) fn count_placed_textures_in_pool_heaps(retired_ids: &[u64]) -> usize {
+    if retired_ids.is_empty() {
+        return 0;
+    }
+    let Ok(map) = PLACED_TEXTURES.try_read() else {
+        return 0;
+    };
+    let mut matches = 0usize;
+    for &ptr in map.values() {
+        // SAFETY: `PLACED_TEXTURES` entries are strictly append-only for process lifetime.
+        let res = unsafe { &*(ptr as *const Resource) };
+        let Some((tex, twin)) = res.host.made.get() else {
+            continue;
+        };
+        let mut hit = crate::poolheap::heap_id_of(&tex.texture).is_some_and(|id| retired_ids.contains(&id));
+        if !hit && let Some(twin) = twin {
+            hit = crate::poolheap::heap_id_of(&twin.colour.texture).is_some_and(|id| retired_ids.contains(&id))
+                || twin
+                    .through
+                    .as_ref()
+                    .and_then(crate::poolheap::heap_id_of)
+                    .is_some_and(|id| retired_ids.contains(&id))
+                || twin
+                    .plane
+                    .as_ref()
+                    .and_then(|p| crate::poolheap::heap_id_of(&p.texture))
+                    .is_some_and(|id| retired_ids.contains(&id));
+        }
+        if hit {
+            matches += 1;
+        }
+    }
+    matches
+}
 
 const PLACED_TLS_CAP: usize = 4096;
 
@@ -3710,5 +3753,20 @@ mod tests {
         // 8 GB guard skips 4K RT pinning so shaders/geometry aren't starved.
         assert!(!should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_DEFAULT, rt, 3840, 7 * GIB, true));
         assert!(should_promote_committed_rt_dsv(D3D12_HEAP_TYPE_DEFAULT, rt, 1920, 7 * GIB, true));
+    }
+
+    #[test]
+    fn rebased_3d_texture_halves_depth_while_arrays_keep_layers() {
+        const TEXTURE_2D: u32 = 3;
+        let tex3d = [TEXTURE_3D, 0, 0, 0, 64, 0, 64, (7 << 16) | 32, 28, 1, 0, 1, 0, 0];
+        assert_eq!(placed_desc_from(&tex3d, 0, 7), tex3d);
+        let mip1 = placed_desc_from(&tex3d, 1, 7);
+        assert_eq!((mip1[4], mip1[6], mip1[7] & 0xffff, mip1[7] >> 16), (32, 32, 16, 6));
+        let mip6 = placed_desc_from(&tex3d, 6, 7);
+        assert_eq!((mip6[4], mip6[6], mip6[7] & 0xffff, mip6[7] >> 16), (1, 1, 1, 1));
+
+        let tex2d_arr = [TEXTURE_2D, 0, 0, 0, 64, 0, 64, (7 << 16) | 6, 28, 1, 0, 1, 0, 0];
+        let arr_mip3 = placed_desc_from(&tex2d_arr, 3, 7);
+        assert_eq!((arr_mip3[4], arr_mip3[6], arr_mip3[7] & 0xffff, arr_mip3[7] >> 16), (8, 8, 6, 4));
     }
 }

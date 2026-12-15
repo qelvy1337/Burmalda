@@ -1,0 +1,56 @@
+name: Issue logs check
+
+# Bug reports need logs: issue forms cannot require a file, so this labels
+# reports without an attached log `needs-logs` (with one comment explaining
+# how to get them) and drops the label once a log is attached.
+
+on:
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    if: ${{ !github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const labels = issue.labels.map(l => l.name);
+            if (!labels.includes('bug') && !labels.includes('needs-logs')) return;
+
+            const { owner, repo } = context.repo;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: issue.number, per_page: 100,
+            });
+            const author = issue.user.login;
+            const texts = [issue.body || '', ...comments.filter(c => c.user.login === author).map(c => c.body || '')];
+            // A file attached on GitHub, or a link to a log / zip / gist / paste.
+            const attached = /github\.com\/user-attachments\/files\/|\.(log|zip|7z|txt)\b|gist\.github|pastebin\.com|paste\.ee/i;
+            const hasLogs = texts.some(t => attached.test(t));
+
+            if (hasLogs) {
+              if (labels.includes('needs-logs')) {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: issue.number, name: 'needs-logs' }).catch(() => {});
+              }
+              return;
+            }
+            if (labels.includes('needs-logs')) return;
+            await github.rest.issues.addLabels({ owner, repo, issue_number: issue.number, labels: ['needs-logs'] });
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: issue.number,
+              body: [
+                `Thanks for the report @${author}! We can't look into it without logs. Please **edit your post or reply** and drag these files in (zip them if GitHub refuses one):`,
+                '',
+                '- `launcher.log`: launcher → **Console → Open Logs Folder**',
+                '- `crashes.log` (if it crashed): `<your data folder>\\7952987A\\crashes.log` (the data folder is in Settings → Game & Paths)',
+                '',
+                'Also make sure you are on the latest version and have tried **PC Setup → Apply all recommended** in the launcher.',
+              ].join('\n'),
+            });

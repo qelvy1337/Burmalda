@@ -119,6 +119,9 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Host device creation (including upscaler setup) can map driver caches
+    // before the title has a chance to reserve its 32-bit graphics heap.
+    larp_hle::modules::xmem::reserve_low4g_cushion();
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;
@@ -277,6 +280,8 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    // SAFETY: image is mapped at `image.base()` and no title threads run yet.
+    unsafe { crate::hooks::audio_mix_unlock(&hash, image.base()) };
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
@@ -309,6 +314,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    larp_hle::modules::lifecycle::drain_saves();
     println!("title exited with {code}");
     Ok(())
 }

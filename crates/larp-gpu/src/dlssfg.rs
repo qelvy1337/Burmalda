@@ -307,7 +307,11 @@ pub fn status() -> String {
     // The layer's upscaler, whose dispatch gives the inputs: as the title
     // was last told, without fixing what it is told first.
     if !crate::dlss::active_upscaler() {
-        return "Needs a temporal upscaler (DLSS, FSR, or XeSS) active.".to_owned();
+        return if crate::dlss::is_passthrough() {
+            "Inactive in Passthrough (No AA). Use DLSS, FSR, or XeSS (+ native mode for 1:1 AA) for Frame Generation.".to_owned()
+        } else {
+            "Inactive in Upscaler = off (Mode 6 has no FidelityFX dispatch). Use DLSS, FSR, or XeSS (+ native mode for 1:1 AA) for Frame Generation.".to_owned()
+        };
     }
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
@@ -341,6 +345,9 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    if !crate::dlss::active_upscaler() {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
         _ => (generator, 0),
@@ -1613,7 +1620,9 @@ fn streamline_off() {
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
     if let Some(side) = held(&SL_SIDE).as_mut() {
-        side.reap();
+        if side.reap() >= side.sent {
+            side.pictures = None;
+        }
     }
     *held(&SL_STRETCHED) = None;
     forget_inputs();

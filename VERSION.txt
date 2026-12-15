@@ -1,6 +1,6 @@
-﻿Version: burmalda-m29b-native-passthrough-fixes
-Type: source
-Parent: burmalda-m27-rebrand (via m29a)
-Date: 2026-12-13
+﻿Version: burmalda-m30g-hle-mips-vram
+Parent: burmalda-m30f-anchor-hlsl-ramshield
 Status: TESTED_OK
-Note: True 1:1 native passthrough (Mode 7), universal monitor auto-res, 12GB VRAM/residency, UAF #4946, Streamline zombie-FG, OwnedFast/stale_read, F10 input-focus, VIrage VICTORY_LOAD_DLLS host hook (0% shader cache)
+Date: 2026-12-15
+Base: larp-v1.3.1-rc.3 (e142346)
+Note: 0% shader cache rebuild, 0% dstorage data.bin rebuild; HLE + Mips + VRAM + warm DXIL shed

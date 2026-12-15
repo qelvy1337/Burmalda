@@ -323,6 +323,26 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Sweeps persistent host-heap descriptor holds (`kept` and `kept_dynamic`) matching
+/// any retired alias-pool `heap_id`.
+pub(crate) fn retire_pool_heaps(retired_ids: &[u64]) -> (usize, usize) {
+    if retired_ids.is_empty() {
+        return (0, 0);
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cleared_static = 0usize;
+    let mut cleared_dyn = 0usize;
+    for &(_, _, ptr) in heaps.iter() {
+        // SAFETY: registered heaps in `SHADER_HEAPS` remain valid while read lock is held.
+        if let Some(Some(host)) = unsafe { &*(ptr as *const Heap) }.host.get() {
+            let (s, d) = host.retire_pool_heaps(retired_ids);
+            cleared_static += s;
+            cleared_dyn += d;
+        }
+    }
+    (cleared_static, cleared_dyn)
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;

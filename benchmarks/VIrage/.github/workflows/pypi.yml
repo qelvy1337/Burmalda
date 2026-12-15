@@ -1,0 +1,36 @@
+# When a maintainer publishes a release, send its wheel to PyPI: the very file that
+# CI checked and that was tried in the game.
+#
+# PyPI accepts it through a trusted publisher (no token): project virage-bench, owner
+# VIrage-bench, repository VIrage, workflow pypi.yml, environment pypi.
+name: PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/virage-bench/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download the release's wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release download "$TAG" --dir release --pattern '*.whl' --pattern SHA256SUMS
+          cd release
+          sha256sum --check --ignore-missing --strict SHA256SUMS
+          mkdir ../dist
+          mv ./*.whl ../dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

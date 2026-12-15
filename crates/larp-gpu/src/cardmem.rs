@@ -123,6 +123,21 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
     }
 
+    /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
+
+    fn pressure_floor(&self) -> u32 {
+        if self.over_budget() {
+            MOST_PRESSURE
+        } else if self.budget != 0 && self.used > self.target() {
+            CARD_OVER_MOST
+        } else {
+            0
+        }
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -218,6 +233,260 @@ pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
 }
 
+/// Whether `band_drop` applies adaptive streaming pressure:
+/// `LARP_BAND_DROP=1` forces ON, `LARP_BAND_DROP=0|off` forces OFF,
+/// unset/`auto` (default) enables ONLY on `< 10 GiB` cards (`< SHARE_UNDER`, e.g. RTX 3060 8 GB).
+fn band_drop_mode(raw: Option<&str>, budget: u64) -> bool {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => budget != 0 && budget < SHARE_UNDER,
+    }
+}
+
+fn band_drop_enabled() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&on) = MODE.get() {
+        return on;
+    }
+    let raw = std::env::var("LARP_BAND_DROP").ok();
+    match raw.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
+        Some(_) => *MODE.get_or_init(|| {
+            let on = band_drop_mode(raw.as_deref(), 0);
+            tracing::info!(on, "card memory: LARP_BAND_DROP override");
+            on
+        }),
+        None => figures().is_some_and(|f| {
+            *MODE.get_or_init(|| {
+                let on = band_drop_mode(Some("auto"), f.budget);
+                tracing::info!(on, budget_mb = f.budget >> 20, "card memory: LARP_BAND_DROP=auto");
+                on
+            })
+        }),
+    }
+}
+
+/// Distance-aware streamed-texture mip drop (`band`: 0 coarsest, 3 finest).
+/// On `>= 10 GiB` GPUs with `LARP_BAND_DROP=auto`, returns plain [`texture_drop`].
+pub fn band_drop(band: u32) -> u32 {
+    if !band_drop_enabled() {
+        return texture_drop();
+    }
+    BAND_CALLS.fetch_add(1, Relaxed);
+    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+}
+
+static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
+    let far = band <= 1;
+    match level {
+        0 => 0,
+        1 => u32::from(far),
+        2 => u32::from(band <= 2),
+        3 => 1 + u32::from(far),
+        _ => MOST_TEXTURE_DROP,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pressure {
+    pub(crate) level: u32,
+    hot: u32,
+    calm: u32,
+    bounces: u32,
+    since_lower: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    pub(crate) refused: u64,
+    pub(crate) pool_milli: u64,
+    pub(crate) card_floor: u32,
+}
+
+pub(crate) const MOST_PRESSURE: u32 = 4;
+const CARD_OVER_MOST: u32 = 2;
+const RAISE_FRAMES: u32 = 8;
+const LOWER_FRAMES: u32 = 450;
+const BOUNCE_FRAMES: u32 = 300;
+const MOST_BOUNCES: u32 = 3;
+
+impl Default for Pressure {
+    fn default() -> Self {
+        Self::NEW
+    }
+}
+
+impl Pressure {
+    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+
+    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        self.since_lower = self.since_lower.saturating_add(1);
+        let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor };
+        if self.level < floor {
+            self.calm = 0;
+            self.hot += 1;
+            if self.hot >= RAISE_FRAMES {
+                self.hot = 0;
+                if self.since_lower <= BOUNCE_FRAMES {
+                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                }
+                self.level += 1;
+                return Some(self.level);
+            }
+            return None;
+        }
+        self.hot = 0;
+        if s.pool_milli >= 900 || self.level == floor {
+            self.calm = 0;
+            return None;
+        }
+        self.calm += 1;
+        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
+            self.calm = 0;
+            self.level -= 1;
+            self.since_lower = 0;
+            if self.level == 0 {
+                self.bounces = self.bounces.saturating_sub(1);
+            }
+            return Some(self.level);
+        }
+        None
+    }
+}
+
+static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static PRESSURE: Mutex<(Pressure, Refusals, BudgetWindow)> =
+    Mutex::new((Pressure::NEW, Refusals { budget: 0, space: 0 }, BudgetWindow::EMPTY));
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BudgetWindow {
+    samples: u64,
+    over_target: u64,
+    at_budget: u64,
+    min_headroom_mb: Option<i64>,
+    refused: u64,
+}
+
+impl BudgetWindow {
+    const EMPTY: Self = Self { samples: 0, over_target: 0, at_budget: 0, min_headroom_mb: None, refused: 0 };
+
+    fn observe(&mut self, frame: u64, card: Option<Figures>, refused: u64) -> Option<(Figures, Self)> {
+        self.refused = self.refused.saturating_add(refused);
+        let f = card.filter(|f| f.budget != 0)?;
+        self.samples += 1;
+        self.over_target += u64::from(f.used > f.target());
+        self.at_budget += u64::from(f.used >= f.budget);
+        let room = ((i128::from(f.budget) - i128::from(f.used)) >> 20) as i64;
+        self.min_headroom_mb = Some(self.min_headroom_mb.map_or(room, |min| min.min(room)));
+        frame.is_multiple_of(SUMMARY_FRAMES).then(|| (f, std::mem::replace(self, Self::EMPTY)))
+    }
+}
+
+#[derive(Default)]
+struct Refusals {
+    budget: u64,
+    space: u64,
+}
+
+impl Refusals {
+    fn sample(&mut self, budget: u64, space: u64) -> Self {
+        let delta = Self { budget: budget.saturating_sub(self.budget), space: space.saturating_sub(self.space) };
+        *self = Self { budget, space };
+        delta
+    }
+}
+
+fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> u64 {
+    if next_budget.is_some_and(|next| next > budget) { space } else { refused }
+}
+
+pub(crate) fn pressure_tick(frame: u64) {
+    let last = PRESSURE_FRAME.load(Relaxed);
+    if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let card = figures();
+    let Ok(mut g) = PRESSURE.try_lock() else { return };
+    let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
+    let (p, seen, window) = &mut *g;
+    let delta = seen.sample(budget_total, space_total);
+    let refused = delta.budget.saturating_add(delta.space);
+    let next_budget = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
+    let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+    let shortage = shortage(refused, delta.space, budget, next_budget);
+    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
+        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        tracing::info!(
+            level,
+            pool_mb = used >> 20,
+            budget_mb = budget >> 20,
+            refused,
+            shortage,
+            card_over = card_floor != 0,
+            card_over_budget = card_floor == MOST_PRESSURE,
+            "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE}"
+        );
+    }
+    if let Some((f, interval)) = window.observe(frame, card, refused) {
+        let level = p.level;
+        drop(g);
+        summary(level, used, budget, refused, f, interval);
+    }
+}
+
+fn texture_heap_room() -> u64 {
+    crate::texheap::bytes().map_or(0, |[heaps, taken]| {
+        heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
+    })
+}
+
+const SUMMARY_FRAMES: u64 = 900;
+
+fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
+    let mb = |b: u64| b >> 20;
+    let (heaps, taken) = crate::texheap::blocks()
+        .zip(crate::texheap::bytes())
+        .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
+    let a = crate::hostmem::now();
+    let pools = a
+        .largest(crate::hostmem::Place::Card)
+        .iter()
+        .map(|(pool, bytes)| format!("{pool:?} {}", mb(*bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    tracing::info!(
+        pools = %pools,
+        free_in_layer_heaps_mb = free,
+        card_mb = mb(f.used),
+        budget_mb = mb(f.budget),
+        target_mb = mb(f.target()),
+        budget_samples = interval.samples,
+        over_target_samples = interval.over_target,
+        at_budget_samples = interval.at_budget,
+        min_headroom_mb = interval.min_headroom_mb,
+        window_refused = interval.refused,
+        heaps_mb = mb(heaps),
+        taken_mb = mb(taken),
+        kept_mb = mb(crate::mips::kept_bytes()),
+        pool_mb = mb(pool),
+        pool_budget_mb = mb(pool_budget),
+        refused,
+        level,
+        pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        "card memory summary"
+    );
+}
+
+#[allow(dead_code)]
+pub fn pressure_level() -> u32 {
+    PRESSURE_LEVEL.load(Relaxed) as u32
+}
+
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
 pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);
@@ -282,12 +551,12 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < UPSCALER_ROOM_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction, frame generation, or an active native temporal
+/// Whether Ray Reconstruction, frame generation, or an active temporal
 /// upscaler (DLSS/FSR/XeSS) is taking extra card memory ([`placement_cap`]).
 fn upscaler_on() -> bool {
     crate::rr::ready()
         || crate::dlssfg::generated_each() > 0
-        || (crate::dlss::is_native() && crate::dlss::active_upscaler())
+        || crate::dlss::active_upscaler()
 }
 
 fn placement_room() -> u64 {
@@ -346,9 +615,9 @@ pub(crate) fn tight_budget() -> bool {
 }
 
 /// The budget under which the alias pool's host copies share memory
-/// (`13 GiB`: covers both 8 GB ~7.2 GiB and 12 GB ~11.3 GiB budgets, leaving
+/// (`10 GiB`: covers 8 GB ~7.2 GiB budgets, leaving 12 GB ~11.3 GiB and
 /// 16 GB+ ~15.1 GiB unshared by default).
-pub(crate) const SHARE_UNDER: u64 = 13 << 30;
+pub(crate) const SHARE_UNDER: u64 = 10 << 30;
 /// Budget under which `texheap` drops block size from 64 MiB to 32 MiB.
 pub(crate) const TIGHT_UNDER: u64 = 13 << 30;
 /// Budget under which `placement_cap()` deducts [`UPSCALER_ROOM`] (8–16 GB).
@@ -464,7 +733,8 @@ mod tests {
     fn twelve_and_sixteen_gb_thresholds_work_and_passthrough_loses_zero() {
         let twelve_gb_budget = 113 * GIB / 10;
         let sixteen_gb_budget = 151 * GIB / 10;
-        assert!(twelve_gb_budget < SHARE_UNDER);
+        assert!(EIGHT_GB_BUDGET < SHARE_UNDER);
+        assert!(twelve_gb_budget >= SHARE_UNDER);
         assert!(twelve_gb_budget < TIGHT_UNDER);
         assert!(sixteen_gb_budget >= SHARE_UNDER);
         assert!(sixteen_gb_budget >= TIGHT_UNDER);
@@ -486,5 +756,14 @@ mod tests {
     fn the_target_is_unchanged_by_the_upscaler_room() {
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 16);
+    }
+
+    #[test]
+    fn band_drop_auto_gates_below_share_under() {
+        let twelve_gb = 113 * GIB / 10;
+        assert!(band_drop_mode(Some("auto"), EIGHT_GB_BUDGET));
+        assert!(!band_drop_mode(Some("auto"), twelve_gb));
+        assert!(band_drop_mode(Some("1"), twelve_gb));
+        assert!(!band_drop_mode(Some("0"), EIGHT_GB_BUDGET));
     }
 }

@@ -104,6 +104,26 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VIEW_STRIPES",
     "LARP_PLACEMENT_API",
     "LARP_LIST_DOMAIN",
+    // Pipeline RAM shedding, quiet driver-cache trim, and hot PSO prewarm.
+    "LARP_SHED_DXIL",
+    "LARP_DRIVER_CACHE_DEBOUNCE_MS",
+    "LARP_DRIVER_CACHE_QUIET",
+    "LARP_DRIVER_CACHE_BG",
+    "LARP_DRIVER_CACHE_TRIM",
+    "LARP_HOT_PSO_PREWARM",
+    "LARP_HOT_PSO_MAX",
+    "LARP_HOT_PSO_MIN_COMMIT_MB",
+    "LARP_PIPELINE_TWO_PHASE",
+    // HLE streaming, low-4G VA cushion, mip read pool, heap/VRAM toggles (`m30g`).
+    "LARP_INFLATE_CACHE_MB",
+    "LARP_INFLATE_STATS",
+    "LARP_LOW4G_CUSHION",
+    "LARP_MIPS_READ_POOL",
+    "LARP_CARD_HEAP_MB",
+    "LARP_HEAP_GROW_ONE",
+    "LARP_ARENA_KEEP",
+    "LARP_OVERBUDGET_TRIM",
+    "LARP_BAND_DROP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

@@ -1,0 +1,22 @@
+[route]
+motion = "actor"
+start = [1876, 1611, 13]
+waypoints = [[1874, 1549, 13.94], [1871, 1470, 13.94], [1872, 1355, 13.94], [1873, 1250, 13.94]]
+end = [1874, 1125, 13.94]
+step_ms = 50
+
+[start_state]
+position = [2010.0856, 1596.4576, 25.2467]
+radius_m = 25
+
+[[passes]]
+name = "day"
+seconds = 300
+hour = 12
+weather = "sunny"
+
+[[passes]]
+name = "night"
+seconds = 300
+hour = 22
+weather = "sunny"

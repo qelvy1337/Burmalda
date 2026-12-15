@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -61,6 +61,14 @@ const DSV_PIN_WINDOW: u64 = 4;
 /// batch (`bury`), or swap-chain back buffer (`ResizeBuffers`) is released so a
 /// reused COM pointer can never match a stale cached descriptor.
 static TARGET_VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+static SHADOW_OD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the active adapter/driver triggers the Blackwell 616-620 `-O3`
+/// tiled-shadow memory guard (`crates::shader_replace::needs_shadow_od`).
+pub(crate) fn shadow_od() -> bool {
+    SHADOW_OD.load(Ordering::Relaxed)
+}
 
 #[inline]
 pub(crate) fn invalidate_target_views() {
@@ -1907,10 +1915,16 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let shadow_od = adapter.as_ref().zip(adapter_desc.as_ref()).is_some_and(|(a, d)| {
+            let desc = String::from_utf16_lossy(&d.Description);
+            let name = desc.trim_end_matches('\0');
+            crate::shader_replace::needs_shadow_od(d.VendorId, false, name, || {
+                a.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
+            })
+        });
+        SHADOW_OD.store(shadow_od, Ordering::Relaxed);
+        let nvidia = adapter_desc.is_some_and(|d| d.VendorId == 0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
@@ -6745,9 +6759,8 @@ impl PreludeSends {
         if let Some(scatter) = self.heap_scatter.take() {
             scatter.signal(host);
         }
-        for handle in self.mips_sent.drain(..) {
-            crate::mips::sent(handle);
-        }
+        let handles: Vec<u64> = self.mips_sent.drain(..).collect();
+        crate::mips::sent(&handles);
     }
 
     fn prepend_into(&mut self, target: &mut Vec<Option<ID3D12CommandList>>, ends: &mut [usize]) {
@@ -8005,6 +8018,7 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
+        let mut sent_handles = Vec::new();
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
             // One exchanged with no drain's copies behind it waited behind
@@ -8017,9 +8031,10 @@ impl Host {
             if let Some(batch) = coalesce.as_deref_mut() {
                 batch.mips_sent.push(*handle);
             } else {
-                crate::mips::sent(*handle);
+                sent_handles.push(*handle);
             }
         }
+        crate::mips::sent(&sent_handles);
         if ahead {
             self.card_sent(crate::queues::GRAPHICS);
         } else {
@@ -10173,6 +10188,7 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        crate::poolheap::drain_retired(finished(), this_submission);
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -14281,6 +14297,7 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        crate::heaps::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -14573,13 +14590,14 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         // Issue #96: if the HWND was destroyed externally (screensaver / session change / forced
-        // WM_CLOSE), stop cleanly instead of running indefinitely as a headless zombie process.
+        // WM_CLOSE), stop cleanly instead of running as a headless zombie process (#267).
         if !p.hwnd.0.is_null() {
             // SAFETY: Win32 IsWindow accepts any HWND value safely.
             let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p.hwnd)).as_bool() };
             if !alive {
-                tracing::error!(hwnd = ?p.hwnd, "present: game window handle is no longer valid; exiting");
-                std::process::exit(1);
+                let hwnd = p.hwnd;
+                finish_window_loss(presenter, &WINDOW_LOST, || window_gone(hwnd));
+                return None;
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
@@ -15586,6 +15604,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if closes_game_window(hwnd.0, message, wparam.0)
+        && let Some(end) = ON_WINDOW_GONE.get()
+    {
+        end();
+        return LRESULT(0);
+    }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
@@ -15594,6 +15618,61 @@ extern "system" fn window_proc(
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// The title hooks every window it creates. Only a close of the presentation
+/// window ends the run. Before the first frame, accept visible root windows.
+pub fn closes_game_window(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize) -> bool {
+    is_close_message(message, wparam)
+        && close_target(hwnd as usize, SHOWN_IN.load(Ordering::Acquire), || {
+            let window = HWND(hwnd);
+            // SAFETY: Win32 inspects the window handle without dereferencing it here.
+            unsafe { IsWindowVisible(window).as_bool() && GetAncestor(window, GA_ROOTOWNER) == window }
+        })
+}
+
+fn is_close_message(message: u32, wparam: usize) -> bool {
+    message == WM_CLOSE || (message == WM_SYSCOMMAND && wparam & 0xfff0 == SC_CLOSE as usize)
+}
+
+fn close_target(hwnd: usize, shown: usize, visible_root: impl FnOnce() -> bool) -> bool {
+    hwnd != 0 && (hwnd == shown || (shown == 0 && visible_root()))
+}
+
+static WINDOW_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Publish the lost state while present is serialized, then release the
+// presenter before entering lifecycle code that might need GPU locks.
+fn finish_window_loss<T>(
+    presenter: std::sync::MutexGuard<'_, T>,
+    lost: &std::sync::atomic::AtomicBool,
+    end: impl FnOnce(),
+) {
+    let first = !lost.swap(true, Ordering::AcqRel);
+    drop(presenter);
+    if first {
+        end();
+    }
+}
+
+static ON_WINDOW_GONE: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what ends the run when the window the picture is shown in is gone.
+pub fn on_window_gone(end: fn()) {
+    let _ = ON_WINDOW_GONE.set(end);
+}
+
+fn window_gone(hwnd: HWND) {
+    tracing::error!(?hwnd, "present: game window handle is no longer valid; ending the title");
+    match ON_WINDOW_GONE.get() {
+        Some(end) => end(),
+        None => {
+            crate::pipeline::save_pipeline_cache();
+            use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            // SAFETY: ends our own process, with no DLL teardown.
+            let _ = unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+        }
+    }
 }
 
 /// Private window message posted to the shown window to switch display mode

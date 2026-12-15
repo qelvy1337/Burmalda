@@ -141,6 +141,9 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Host DXIL bytecode; may be shed asynchronously after warmup ([`shed_dxil_async`])
+    /// and reloaded from disk shader cache on demand.
+    dxil: Mutex<Option<Arc<[u8]>>>,
     plan: OnceLock<Arc<host::Plan>>,
 }
 
@@ -149,6 +152,82 @@ impl Translated {
     pub(crate) fn plan(&self) -> Arc<host::Plan> {
         Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self))))
     }
+
+    fn store_dxil(&mut self) {
+        let bytes = std::mem::take(&mut self.host.dxil);
+        if !bytes.is_empty() {
+            *self.dxil.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::from(bytes));
+        }
+    }
+
+    fn take_dxil(&self) -> Option<Arc<[u8]>> {
+        self.dxil.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn shed_dxil_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
+}
+
+/// Asynchronously sheds non-replaced host DXIL bytecode blobs after startup
+/// pipeline warmup completes (`LARP_SHED_DXIL=1` default, `=0` disables),
+/// dropping buffers on an IDLE worker thread to protect 16 GB RAM rigs.
+pub(crate) fn shed_dxil_async() {
+    if !shed_dxil_enabled() {
+        return;
+    }
+    let snapshot: Vec<Arc<Shader>> = {
+        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
+    };
+    let mut shed_blobs: Vec<Arc<[u8]>> = Vec::new();
+    let mut shed_bytes = 0u64;
+    for s in &snapshot {
+        if s.container.is_empty() {
+            continue;
+        }
+        if let Some(Some(t)) = s.translated.get()
+            && !t.replaced
+            && let Some(arc) = t.take_dxil()
+        {
+            shed_bytes += arc.len() as u64;
+            shed_blobs.push(arc);
+        }
+        if let Some(Some(t)) = s.quad.get()
+            && !t.replaced
+            && let Some(arc) = t.take_dxil()
+        {
+            shed_bytes += arc.len() as u64;
+            shed_blobs.push(arc);
+        }
+    }
+    if shed_blobs.is_empty() {
+        return;
+    }
+    let count = shed_blobs.len();
+    let drop_work = move || {
+        // SAFETY: lowers only this short-lived drop helper to IDLE priority.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_IDLE,
+            );
+        }
+        drop(shed_blobs);
+    };
+    if std::thread::Builder::new().name("larp-dxil-shed".into()).spawn(drop_work).is_err() {
+        tracing::debug!("shader translations: shedding DXIL synchronously (spawn skipped)");
+    }
+    tracing::info!(
+        count,
+        freed_mb = format_args!("{:.1}", shed_bytes as f64 / (1024.0 * 1024.0)),
+        "shader translations: shed DXIL blobs asynchronously after warmup (LARP_SHED_DXIL=1)"
+    );
 }
 
 impl Shader {
@@ -167,6 +246,32 @@ impl Shader {
                 .and_then(|part| larp_shader::native_programs(part.data).ok())
                 .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
         })
+    }
+
+    /// Returns held host DXIL bytecode or reloads it on demand from the disk
+    /// shader cache if shed after warmup (`shed_dxil_async`), without re-pinning.
+    pub(crate) fn dxil_bytes(&self, t: &Translated, quad: bool) -> Option<Arc<[u8]>> {
+        if let Some(arc) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(arc));
+        }
+        if !t.host.dxil.is_empty() {
+            return Some(Arc::from(t.host.dxil.as_slice()));
+        }
+        if self.container.is_empty() || t.replaced {
+            return None;
+        }
+        let reloaded = if quad {
+            crate::shader_cache::host_shader_quad_masked(&self.container)
+        } else {
+            crate::shader_cache::host_shader(&self.container)
+        };
+        match reloaded {
+            Ok(host) => Some(Arc::from(host.dxil)),
+            Err(e) => {
+                tracing::warn!(hash = %self.hash, quad, error = %e, "shader: shed DXIL could not be reloaded");
+                None
+            }
+        }
     }
 
     /// The translation, made on first use; a shader that does not
@@ -248,7 +353,7 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
-                if let Ok(t) = &done {
+                if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
@@ -268,6 +373,7 @@ impl Shader {
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    t.store_dxil();
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -340,7 +446,10 @@ impl Shader {
             let done = translate(&self.container, false, spill_cell);
             drop(zone);
             match done {
-                Ok(t) => Some(t),
+                Ok(mut t) => {
+                    t.store_dxil();
+                    Some(t)
+                }
                 Err(e) => {
                     tracing::warn!(
                         stage = self.stage,
@@ -389,7 +498,7 @@ impl Shader {
                 let done = translate(&self.container, true, None);
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -400,6 +509,7 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
+                        t.store_dxil();
                         Some(t)
                     }
                     Err(e) => {
@@ -465,15 +575,16 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let first_t = first.translated()?;
+    let first_dxil = first.dxil_bytes(first_t, false)?;
+    let host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
             return None;
         }
     };
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let mut entry = Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -481,8 +592,12 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        dxil: Mutex::new(None),
         plan: OnceLock::new(),
-    }));
+    };
+    entry.store_dxil();
+    let translated = OnceLock::new();
+    let _ = translated.set(Some(entry));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
@@ -574,7 +689,17 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, plan: OnceLock::new() }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        dxil: Mutex::new(None),
+        plan: OnceLock::new(),
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -671,7 +796,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();
@@ -1034,6 +1161,8 @@ pub(crate) mod samplers;
 mod make;
 mod manifest;
 
+pub(crate) use make::avail_memory_headroom;
+
 /// Whether startup / loading bulk pipeline compilation is still active (`HOLD` or `AT_PHASES`).
 pub(crate) fn bulk_building() -> bool {
     make::bulk_building()
@@ -1205,4 +1334,19 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod shed_tests {
+    use super::shed_dxil_enabled_from;
+
+    #[test]
+    fn shed_dxil_defaults_on_and_honors_disable() {
+        assert!(shed_dxil_enabled_from(None));
+        assert!(shed_dxil_enabled_from(Some("1")));
+        assert!(shed_dxil_enabled_from(Some("true")));
+        assert!(!shed_dxil_enabled_from(Some("0")));
+        assert!(!shed_dxil_enabled_from(Some("off")));
+        assert!(!shed_dxil_enabled_from(Some("FALSE")));
+    }
 }

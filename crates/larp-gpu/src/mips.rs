@@ -427,25 +427,108 @@ struct Buffer {
     check: Option<Box<Check>>,
 }
 
-/// A transient buffer's bytes, freed with the last reference to them: the
-/// map's, and one per storage request that names memory in them, from the
-/// request's enqueue to its end ([`Hold`]).
+/// A transient buffer's bytes, freed or pooled with the last reference to them.
+/// With `LARP_MIPS_READ_POOL=1` (default on), blocks come from a power-of-two
+/// 64-byte-aligned pool (capped at 64 MiB under low RAM, 128 MiB otherwise).
 struct Memory {
     at: *mut u8,
     len: usize,
+    cap: usize,
+    pooled: bool,
 }
 
-// SAFETY: plain heap memory, written by the storage workers through their
-// requests' destinations (each request its own bytes) and read by the
-// detiling once every byte has landed.
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+const MEMORY_ALIGN: usize = 64;
+const POOL_MIN_SHIFT: u32 = 12;
+const POOL_CLASSES: usize = 20;
+const POOL_BYTES: usize = 128 << 20;
+const POOL_BYTES_LOW_RAM: usize = 64 << 20;
+
+fn class_of(len: usize) -> Option<(usize, usize)> {
+    let cap = len.max(1).checked_next_power_of_two()?.max(1 << POOL_MIN_SHIFT);
+    let class = (cap.trailing_zeros() - POOL_MIN_SHIFT) as usize;
+    (class < POOL_CLASSES).then_some((class, cap))
+}
+
+fn pool_limit_bytes() -> usize {
+    if crate::heaps::low_ram() { POOL_BYTES_LOW_RAM } else { POOL_BYTES }
+}
+
+struct Pool {
+    free: [Vec<usize>; POOL_CLASSES],
+    bytes: usize,
+}
+
+impl Pool {
+    const fn new() -> Pool {
+        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+    }
+
+    fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
+        let at = self.free.get_mut(class)?.pop()?;
+        self.bytes -= cap;
+        Some(at)
+    }
+
+    fn give(&mut self, class: usize, cap: usize, at: usize, limit: usize) -> bool {
+        if self.bytes + cap > limit {
+            return false;
+        }
+        let Some(free) = self.free.get_mut(class) else { return false };
+        free.push(at);
+        self.bytes += cap;
+        true
+    }
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+static POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn read_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_MIPS_READ_POOL", "pooled mip read buffers")
+}
+
 impl Memory {
+    /// `len` bytes for a read; call with NO `MIPS` lock held.
+    fn for_read(len: usize) -> Arc<Memory> {
+        if read_pool()
+            && let Some((class, cap)) = class_of(len)
+        {
+            let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let at = match reused {
+                Some(at) => {
+                    POOL_HITS.fetch_add(1, Relaxed);
+                    at as *mut u8
+                }
+                None => {
+                    POOL_MISSES.fetch_add(1, Relaxed);
+                    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+                    // SAFETY: non-zero layout.
+                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    if at.is_null() {
+                        std::alloc::handle_alloc_error(layout);
+                    }
+                    at
+                }
+            };
+            return Arc::new(Memory { at, len, cap, pooled: true });
+        }
+        Memory::zeroed(len)
+    }
+
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        let layout = std::alloc::Layout::from_size_align(len.max(1), MEMORY_ALIGN).expect("a buffer's layout");
+        // SAFETY: non-zero layout.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        if at.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Arc::new(Memory { at, len, cap: len.max(1), pooled: false })
     }
 
     /// The bytes, to read.
@@ -454,15 +537,25 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: `self.at` holds `self.len` readable bytes while `self` lives.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        if self.pooled
+            && let Some((class, cap)) = class_of(self.len)
+            && POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give(class, cap, self.at as usize, pool_limit_bytes())
+        {
+            return;
+        }
+        let align_layout = std::alloc::Layout::from_size_align(self.cap.max(1), MEMORY_ALIGN).expect("a buffer's layout");
+        // SAFETY: allocated with `align_layout` and neither pooled nor kept.
+        unsafe { std::alloc::dealloc(self.at, align_layout) };
     }
 }
 
@@ -737,6 +830,8 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // Allocated/taken from POOL strictly BEFORE acquiring `MIPS` lock (17-05).
+    let memory = Memory::for_read(len as usize);
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -788,7 +883,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1942,6 +2036,8 @@ pub struct Loaded {
     /// chunks are read before its place), and their size.
     pub memory: usize,
     pub size: u64,
+    /// Maximum prefix the title's CPU row reader can address for this width.
+    pub row_prefix_len: usize,
 }
 
 /// A loaded handle's own part of its record.
@@ -1954,6 +2050,10 @@ struct Loading {
     /// The layer's resource objects at the handle that live
     /// (`crate::resource` `at_handle`).
     objects: u32,
+    /// Bounded original placed bytes (including padding), or a later reconstruction.
+    row_prefix: Option<Arc<[u8]>>,
+    /// Detect an object published and released during a readback.
+    row_epoch: u64,
     /// Its upload while the drain has not sent it ([`sent`]): where
     /// [`level_image`] reads its levels; and whether the drain has sent its
     /// upload and exchange (its texture is in its resting state from then).
@@ -1961,6 +2061,13 @@ struct Loading {
     sent: bool,
     /// A loaded level reader waits here until the worker publishes its upload.
     landing: Option<Arc<Landing>>,
+}
+
+impl Loading {
+    fn invalidate_rows(&mut self) {
+        self.row_prefix = None;
+        self.row_epoch = self.row_epoch.wrapping_add(1);
+    }
 }
 
 /// Completion of a queued detile. Readers wait without the handles' lock.
@@ -2026,6 +2133,16 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         shifted: false,
         content: None,
     };
+    let has_bytes = l.memory != 0 && l.size != 0;
+    let row_prefix = if has_bytes {
+        // SAFETY: committed bytes given by the title's constructor, written
+        // by the storage read before the place.
+        let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+        let prefix_len = l.row_prefix_len.min(bytes.len());
+        (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]))
+    } else {
+        None
+    };
     let mut record = Record {
         range,
         key,
@@ -2042,6 +2159,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             field: false,
             told: false,
             objects: 0,
+            row_prefix,
+            row_epoch: 0,
             unsent: None,
             sent: false,
             landing: None,
@@ -2049,7 +2168,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     };
     let mut job = None;
     let mut upload = None;
-    let has_bytes = l.memory != 0 && l.size != 0;
     if let (Some(shape), Some(hosted)) = (&shape, &hosted)
         && has_bytes
     {
@@ -2334,6 +2452,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
+            l.invalidate_rows();
         }
         Ok(hosted)
     });
@@ -2454,27 +2573,39 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
+/// Batched [`sent`] for every loaded handle queued in a drain submission (`Host::mips_send`).
+pub(crate) fn sent(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for &handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }
 
-/// A reader's plain image of title level `level` of loaded handle
-/// `handle`'s texture: tight rows (of blocks), slices in order. From its
-/// upload memory after any deferred detile finishes and while the drain
-/// has not sent its upload; else copied into a read-back buffer by the
-/// layer's own list on the graphics queue, behind the upload, which this
-/// thread waits for (`Host::read_now`). The texture is in its resting
-/// state, which a copy reads, as no list moves a texture with no object.
-/// None, with the premise said: not a live loaded handle, a texture with a
-/// resource object (its state is the title's lists'), a level not held.
+fn unread(kind: usize, detail: bool, what: impl FnOnce() -> String) -> String {
+    if !detail {
+        premise(kind, what);
+        return String::new();
+    }
+    let what = what();
+    let whole = format!("{}: {what}", PREMISE_NAMES[kind]);
+    premise(kind, || what);
+    whole
+}
+
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
+    read_level(handle, level, false).ok()
+}
+
+fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
         Image(CpuImage),
@@ -2482,64 +2613,49 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Wait(Arc<Landing>),
     }
     let look = || with_mips(|m| {
-        let r = match record(m, handle) {
-            Ok(r) => r,
-            Err(kind) => {
-                premise(kind, || format!("level_image({handle:#x}, {level})"));
-                return None;
-            }
-        };
+        let r = record(m, handle)
+            .map_err(|kind| unread(kind, detail, || format!("level_image({handle:#x}, {level})")))?;
         let texinfo = r.range.texinfo;
         let Some(l) = r.loaded.as_ref() else {
-            premise(OTHER_KIND, || format!("level_image({handle:#x}, {level}) of a mip handle"));
-            return None;
+            return Err(unread(OTHER_KIND, detail, || format!("level_image({handle:#x}, {level}) of a mip handle")));
         };
         if l.objects > 0 {
-            premise(READ_OBJECT, || {
+            return Err(unread(READ_OBJECT, detail, || {
                 format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
-            });
-            return None;
+            }));
         }
         let Some((_, shape, hosted)) = r.shown.clone() else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
-            return None;
+            return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture")));
         };
         if let Some(landing) = &l.landing {
-            return Some(Got::Wait(landing.clone()));
+            return Ok(Got::Wait(landing.clone()));
         }
         let Some(plan) = plan(&shape, &hosted, level) else {
-            premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
-            return None;
+            return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it")));
         };
         match &l.unsent {
             Some(u) => {
-                // Each piece where the detiling put it.
                 let mut at = Vec::with_capacity(plan.parts.len());
                 for &(sub, _) in &plan.parts {
                     let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
+                        return Err(unread(NOT_READ, detail, || {
                             format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
+                        }));
                     };
                     at.push((sub, f));
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
+                // SAFETY: the upload memory's mapping holds each footprint.
                 let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
                 add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                Ok(Got::Image(plan.image(bytes)))
             }
-            None if l.sent => Some(Got::Card(hosted, plan)),
-            None => {
-                premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
-                None
-            }
+            None if l.sent => Ok(Got::Card(hosted, plan)),
+            None => Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"))),
         }
     });
     let (hosted, plan) = loop {
         match look()? {
-            Got::Image(image) => return Some(image),
+            Got::Image(image) => return Ok(image),
             Got::Card(hosted, plan) => break (hosted, plan),
             Got::Wait(landing) => {
                 let began = std::time::Instant::now();
@@ -2554,34 +2670,49 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
-        premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
-        return None;
+        return Err(unread(NOT_READ, detail, || {
+            format!("level {level} of loaded handle {handle:#x} could not be read back from the card")
+        }));
     };
     add(IMAGES_CARD, 1);
     // SAFETY: the read-back buffer's bytes hold each footprint.
     let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
-    Some(plan.image(bytes))
+    Ok(plan.image(bytes))
 }
 
-/// The first `len` bytes of loaded handle `handle`'s memory as the title
-/// placed them (fewer where the texture is smaller), for title code that
-/// reads a texture's memory itself, with no layout object (`apps/larp`
-/// `mips.rs` `rows_from_memory`): the plain images ([`level_image`]) of the
-/// levels that begin there, each put back by the layout the bytes came in
-/// (`larp_formats::texture::Layout::tile`). What the layout leaves
-/// between levels is zero. None, with the premise said: not a live loaded
-/// handle, a level's image not to be had, a layout with no address for an
-/// element.
-pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
-    let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
-    let layout = with_mips(|m| match record(m, handle) {
-        Ok(r) if r.loaded.is_some() => r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone()),
-        _ => None,
-    });
-    let Some(layout) = layout else {
-        premise(NOT_READ, || format!("the memory of loaded handle {handle:#x} asked for: it has no texture"));
-        return None;
+/// First `len` bytes of loaded handle `handle`'s original placed memory:
+/// returns the bounded prefix cached at placement while no resource object
+/// intervened, otherwise rebuilds and caches from level images (`17-08`).
+pub fn memory_start(handle: u64, len: usize) -> Result<Arc<[u8]>, String> {
+    enum Source {
+        Saved(Arc<[u8]>),
+        Rebuild(Arc<Shape>, u64),
+    }
+    let source = with_mips(|m| {
+        let r = record(m, handle)
+            .map_err(|kind| unread(kind, true, || format!("reading rows of handle {handle:#x}")))?;
+        let Some(l) = &r.loaded else {
+            return Err(unread(OTHER_KIND, true, || format!("reading rows of mip handle {handle:#x}")));
+        };
+        if let Some(bytes) = &l.row_prefix
+            && bytes.len() >= len.min(r.range.size as usize)
+        {
+            return Ok(Source::Saved(bytes.clone()));
+        }
+        if l.objects > 0 {
+            return Err(unread(READ_OBJECT, true, || format!("loaded handle {handle:#x} has a resource object")));
+        }
+        let Some((_, shape, _)) = &r.shown else {
+            return Err(unread(NOT_READ, true, || format!("loaded handle {handle:#x} has no texture")));
+        };
+        Ok(Source::Rebuild(shape.clone(), l.row_epoch))
+    })?;
+    let (shape, epoch) = match source {
+        Source::Saved(bytes) => return Ok(bytes),
+        Source::Rebuild(shape, epoch) => (shape, epoch),
     };
+    let _zone = larp_tracy::zone!("mips: a loaded texture's memory rebuilt");
+    let layout = shape.layout();
     let len = len.min(layout.size as usize);
     let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if three_d { 1 } else { layout.slices };
@@ -2589,26 +2720,39 @@ pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     for level in 0..layout.desc.mips.min(layout.mips.len() as u32) {
         let mut image = None;
         for slice in 0..slices {
-            if place(&layout, level, slice).0 >= len as u64 {
+            if place(layout, level, slice).0 >= len as u64 {
                 continue;
             }
-            if image.is_none() {
-                image = Some(level_image(handle, level)?);
-            }
-            let i = image.as_ref()?;
+            let i: &CpuImage = match image {
+                Some(ref i) => i,
+                None => image.insert(read_level(handle, level, true)?),
+            };
             let slice_bytes = i.row_bytes as usize * i.rows as usize;
             let rows = if three_d { i.bytes.get(..) } else { i.bytes.get(slice as usize * slice_bytes..) };
             let put = rows.map(|rows| layout.tile(&mut tiled, level, slice, rows, i.row_bytes as usize, slice_bytes));
             if !matches!(put, Some(Ok(()))) {
-                premise(NOT_READ, || {
-                    format!("the memory of loaded handle {handle:#x} asked for: level {level} of slice {slice} is not put back by its layout ({put:?})")
-                });
-                return None;
+                return Err(unread(NOT_READ, true, || {
+                    format!("level {level} slice {slice} of loaded handle {handle:#x} could not be tiled ({put:?})")
+                }));
             }
         }
     }
     tiled.truncate(len);
-    Some(tiled)
+    let bytes: Arc<[u8]> = tiled.into();
+    with_mips(|m| {
+        let r = record(m, handle)
+            .map_err(|kind| unread(kind, true, || format!("loaded handle {handle:#x} vanished during row readback")))?;
+        let Some(l) = r.loaded.as_mut() else {
+            return Err(unread(OTHER_KIND, true, || format!("loaded handle {handle:#x} changed kind")));
+        };
+        if l.objects > 0 || l.row_epoch != epoch {
+            return Err(unread(READ_OBJECT, true, || format!("loaded handle {handle:#x} changed during row readback")));
+        }
+        if l.row_prefix.as_ref().is_none_or(|old| old.len() < bytes.len()) {
+            l.row_prefix = Some(bytes.clone());
+        }
+        Ok(bytes)
+    })
 }
 
 /// A level's subresources, one per slice, and their footprints packed in a

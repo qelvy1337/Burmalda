@@ -1204,6 +1204,8 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    /// Send the mixer's zero-output branch through the stream manager's lock release.
+    pub audio_mix_unlock: Option<Load>,
     pub first_person: Option<FirstPerson>,
     /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
     /// the jump to where the title turns the last frame's camera towards
@@ -1910,6 +1912,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    // at +0x4B40, the mixer tests [rdi+0x52C]. The original JE skips the
+    // unlock. The normal exit passes the same manager in RCX to +0x4D9DAB0.
+    audio_mix_unlock: Some(Load {
+        rva: 0x526_7747,
+        old: &[0x0F, 0x84, 0xAE, 0x05, 0, 0],
+        new: &[0x0F, 0x84, 0x32, 0x05, 0, 0],
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2314,5 +2323,22 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn the_audio_mix_unlock_is_a_je_to_the_unlocking_exit() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_mix_unlock)
+            .expect("1.0.2.1 audio_mix_unlock entry");
+        assert_eq!(p.rva, 0x526_7747);
+        let target = |bytes: &[u8]| {
+            assert_eq!(bytes.len(), 6);
+            assert_eq!(bytes[..2], [0x0F, 0x84], "je rel32");
+            let disp = i32::from_le_bytes(bytes[2..].try_into().unwrap());
+            (p.rva + 6).wrapping_add_signed(disp as isize)
+        };
+        assert_eq!(target(p.old), 0x526_7CFB);
+        assert_eq!(target(p.new), 0x526_7C7F);
+        assert!(hooks(&"0".repeat(64)).and_then(|h| h.audio_mix_unlock).is_none());
     }
 }

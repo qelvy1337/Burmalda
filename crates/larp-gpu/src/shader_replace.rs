@@ -201,10 +201,68 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// Program hash for the structured tiled-shadow compute shader (`191ecaed66eea3b1`).
+const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
+
+/// Exact container size & DXIL digest `[4..20]` of our compiled structured `-O3`
+/// `191ecaed66eea3b1.compute.dxil` (populated/verified against `apps/larp/build.rs`).
+const STRUCTURED_SHADOW_LEN: usize = 40_636;
+const STRUCTURED_SHADOW: [u8; 16] = [
+    0x6f, 0xb8, 0xd1, 0x0f, 0x4b, 0xe5, 0xb7, 0x3e, 0xb4, 0xad, 0x39, 0xf9, 0x53, 0x4c, 0x2d, 0x9a,
+];
+
+/// Runtime A/B toggle for the structured `191ecaed` `-O3` replacement
+/// (`LARP_REPLACE_191ECAED=0` disables to compare against translated shader).
+fn replace_191ecaed_enabled_from(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn replace_191ecaed_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| replace_191ecaed_enabled_from(std::env::var("LARP_REPLACE_191ECAED").ok().as_deref()))
+}
+
+fn structured_shadow(bytes: &[u8]) -> bool {
+    STRUCTURED_SHADOW_LEN > 0 && bytes.len() == STRUCTURED_SHADOW_LEN && bytes.get(4..20) == Some(&STRUCTURED_SHADOW)
+}
+
+/// Returns `true` on NVIDIA Blackwell desktop GPUs running 616.00-620.99 Windows
+/// drivers where compiling an unstructured flat `191ecaed` shader risks OOM.
+pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnOnce() -> Option<u64>) -> bool {
+    if vendor != 0x10de || wine {
+        return false;
+    }
+    let name = name.to_ascii_uppercase();
+    let mut words = name.split_ascii_whitespace();
+    let blackwell = words.clone().any(|word| word == "BLACKWELL")
+        || (!words.clone().any(|word| matches!(word, "ADA" | "QUADRO"))
+            && words.any(|word| word == "RTX")
+            && words.next().is_some_and(|model| {
+                let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
+                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
+            }));
+    if !blackwell {
+        return false;
+    }
+    umd().is_some_and(|version| {
+        let build = ((version >> 16) & 0xffff) as u32;
+        let revision = (version & 0xffff) as u32;
+        revision < 10_000 && (61600..62100).contains(&((build % 10) * 10_000 + revision))
+    })
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(ReplacementHash::parse(hash)?, stage))
+    let key = (ReplacementHash::parse(hash)?, stage);
+    if key == SHADOW && !replace_191ecaed_enabled() {
+        return None;
+    }
+    let f = files().get(&key)?;
+    if key == SHADOW && crate::host::shadow_od() && !structured_shadow(&f.bytes) {
+        return None;
+    }
+    Some(f)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -225,6 +283,7 @@ pub(crate) fn identity() -> [u8; 32] {
     static IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
     *IDENTITY.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
+        hash.update(&[u8::from(replace_191ecaed_enabled()), u8::from(crate::host::shadow_od())]);
         let Some(Ok(files)) = FOLDER.get() else {
             hash.update(b"no shader replacements");
             return *hash.finalize().as_bytes();
@@ -968,5 +1027,27 @@ mod tests {
         for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
+    }
+
+    #[test]
+    fn blackwell_shadow_od_guard_and_ab_toggle() {
+        assert!(super::replace_191ecaed_enabled_from(None));
+        assert!(super::replace_191ecaed_enabled_from(Some("1")));
+        assert!(!super::replace_191ecaed_enabled_from(Some("0")));
+        assert!(!super::replace_191ecaed_enabled_from(Some("off")));
+
+        let drv_616_92 = Some((32u64 << 48) | (16u64 << 16) | 1692u64);
+        let drv_621_00 = Some((32u64 << 48) | (16u64 << 16) | 2100u64);
+        assert!(super::needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5070", || drv_616_92));
+        assert!(!super::needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 5070", || drv_621_00));
+        assert!(!super::needs_shadow_od(0x10de, false, "NVIDIA GeForce RTX 3080 Ti", || drv_616_92));
+
+        let mut blob = vec![0u8; super::STRUCTURED_SHADOW_LEN];
+        blob[4..20].copy_from_slice(&super::STRUCTURED_SHADOW);
+        assert!(super::structured_shadow(&blob));
+        blob[5] ^= 1;
+        assert!(!super::structured_shadow(&blob));
+        blob.pop();
+        assert!(!super::structured_shadow(&blob));
     }
 }

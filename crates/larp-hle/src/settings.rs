@@ -178,14 +178,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .ok()
             .filter(|r| (1..=1000).contains(r))
             .map(f64::from),
-        // One of the option's own values, by its text, or its number; off
-        // also leaves the title's upscaler unhooked
-        // (`larp_gpu::dlss::wanted`).
+        // One of the option's own values, by its text, or its number; taau/console
+        // also leave the title's upscaler unhooked (`larp_gpu::dlss::wanted`).
         Target::Upscaler | Target::FrameGenerator => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "passthrough" | "native" | "taau" | "console" if s.target == Target::Upscaler => Some(0.0),
+            "0" | "off" | "taau" | "console" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" if s.target == Target::Upscaler => Some(3.0),
+            "4" | "passthrough" | "native" if s.target == Target::Upscaler => Some(4.0),
             _ => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -274,17 +274,10 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => {
-            let taau_env = std::env::var("LARP_UPSCALER").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "taau" | "console")
-            });
             let mapped = match value.map(|v| v as u32) {
-                Some(0) => {
-                    if taau_env || !larp_gpu::dlss::passthrough_ready() {
-                        Some(larp_gpu::dlss::OWN)
-                    } else {
-                        Some(larp_gpu::dlss::PASSTHROUGH)
-                    }
-                }
+                Some(0) => Some(larp_gpu::dlss::OWN),
+                Some(4) if larp_gpu::dlss::passthrough_ready() => Some(larp_gpu::dlss::PASSTHROUGH),
+                Some(4) => Some(larp_gpu::dlss::OWN),
                 other => other,
             };
             larp_gpu::dlss::ask_upscaler(mapped);
@@ -323,7 +316,24 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
-        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::Upscaler => larp_gpu::dlss::status(),
+        Target::UpscalerScale => {
+            if !larp_gpu::dlss::active_upscaler() {
+                "Ignored while Upscaler is off (Mode 6) or passthrough.".to_owned()
+            } else {
+                larp_gpu::dlss::status()
+            }
+        }
+        Target::Field { at: 0x4CC | 0x594, .. } => {
+            if larp_gpu::dlss::answers() {
+                format!(
+                    "Ignored by engine while {} (Mode 7) is active; set Upscaler to off (Mode 6) to use this.",
+                    larp_gpu::dlss::active_name()
+                )
+            } else {
+                "Active (title's own Mode 6).".to_owned()
+            }
+        }
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),

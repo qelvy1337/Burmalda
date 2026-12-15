@@ -848,6 +848,10 @@ impl HostPipeline {
                 s.translated()
             }
         }
+        fn dxil_of(s: &Shader, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
+            let t = translation(s, quad, fallback)?;
+            s.dxil_bytes(t, quad)
+        }
         let can_fallback =
             !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
         for &(s, _, quad) in &stages {
@@ -1063,6 +1067,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let code_blobs: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| dxil_of(s, quad, fallback)).collect();
+        if code_blobs.iter().any(Option::is_none) {
+            return refuse("shader DXIL bytecode unavailable", shaders);
+        }
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
@@ -1071,11 +1079,11 @@ impl HostPipeline {
                 let Some(vs_t) = translation(vs_shader, vs_quad, fallback) else {
                     return false;
                 };
-                let ps_dxil = stages
-                    .get(1)
-                    .and_then(|&(ps_shader, _, ps_quad)| translation(ps_shader, ps_quad, fallback))
-                    .map(|t| t.host.dxil.as_slice());
-                zero_gs_rect_eligible(&vs_shader.hash, vs_t.replaced, &vs_t.host.dxil, ps_dxil)
+                let Some(vs_dxil) = code_blobs.first().and_then(|b| b.as_deref()) else {
+                    return false;
+                };
+                let ps_dxil = code_blobs.get(1).and_then(|b| b.as_deref());
+                zero_gs_rect_eligible(&vs_shader.hash, vs_t.replaced, vs_dxil, ps_dxil)
             });
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
@@ -1105,11 +1113,11 @@ impl HostPipeline {
             Cow::Owned(combined)
         };
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad, fallback)).map_or(
+            code_blobs.get(i).and_then(|o| o.as_ref()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
                 },
             )
         };
@@ -1272,9 +1280,9 @@ impl HostPipeline {
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, fallback));
-            let vs = &translation(stages[0].0, stages[0].2, fallback)?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let ps = code_blobs.get(1).and_then(|o| o.as_deref());
+            let vs = code_blobs.first().and_then(|o| o.as_deref())?;
+            match larp_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }

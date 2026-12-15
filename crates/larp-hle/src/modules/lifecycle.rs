@@ -168,9 +168,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A close: the user's (close button, Alt+F4, window or taskbar menu),
+    // or a WM_CLOSE sent to the window from outside (Task Manager's End
+    // task, taskkill without /F, a tool). A console title never sees
+    // either; passed on, a WM_CLOSE reaches the title's procedure, which
+    // destroys the window under the swap chain and frame generation.
+    if larp_gpu::closes_game_window(hwnd, message, wparam) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -204,6 +207,20 @@ extern "system" fn window_proc(
     }
 }
 
+/// The window the picture is shown in is gone (`larp_gpu::on_window_gone`:
+/// destroyed under the swap chain): the title ends as on a close, with no
+/// `std::process::exit`, whose DLL teardown would run under the frame
+/// generation threads.
+pub(crate) fn window_gone() {
+    end_title("window gone", Box::new(|| {}));
+}
+
+/// Stop accepting async saves and drain pending commits while the save
+/// workers are still running. Call only when the title is ending.
+pub fn drain_saves() {
+    super::xgamesave::shutdown();
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
@@ -223,6 +240,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
+            // Suspend routines can submit saves. Drain before relaunch or
+            // termination even when the suspend deadline won the race.
+            drain_saves();
             then();
         }
         end();

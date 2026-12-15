@@ -1273,6 +1273,9 @@ pub fn wait_until_all_made() {
     AT_PHASES.store(false, Ordering::Relaxed);
     AVAILABLE.notify_all();
     sync_driver_compiler_priority(false);
+    if waiting > 0 {
+        super::shed_dxil_async();
+    }
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1381,6 +1384,7 @@ fn progress() {
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
                         "pipelines: startup queue drained, switching to steady workers"
                     );
+                    super::shed_dxil_async();
                 }
             } else {
                 empty_since = None;
@@ -1550,7 +1554,7 @@ impl Drop for ActiveSlotGuard {
     fn drop(&mut self) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.release_slot(self.requested);
-        self.notify.notify_all();
+        self.notify.notify_one();
     }
 }
 
@@ -1946,7 +1950,7 @@ fn worker_count() -> (usize, usize) {
 /// physical free RAM (`ullAvailPhys`): monitoring both prevents high-core
 /// compile bursts from exhausting physical RAM and disk-thrashing a System
 /// Managed pagefile while virtual commit still looks healthy (#239).
-fn avail_memory_headroom() -> Option<(u64, u64)> {
+pub(crate) fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
 }
 
@@ -2325,7 +2329,15 @@ fn workers() -> bool {
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        item.pending.make();
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| item.pending.make()));
+                        if res.is_err() {
+                            tracing::error!(
+                                shaders = ?item.pending.shaders,
+                                "host pipeline worker: panic during build; marking failed to avoid hang"
+                            );
+                            let _ = item.pending.made.set(None);
+                            notify_done();
+                        }
                         drop(item._slot);
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);

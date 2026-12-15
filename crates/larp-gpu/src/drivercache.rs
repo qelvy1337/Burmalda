@@ -1,12 +1,32 @@
 //! Trims cold NVIDIA DXCache mappings from the Windows working set.
 
 use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Looks for views, then the thread ends.
+/// Looks for views, then transitions to quiet-gated post-startup trim monitoring.
 const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
+const MIN_DEBOUNCE_MS: u64 = 2000;
+
+static UNCACHED_PSO_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Notifies the driver-cache trimmer that a new uncached host pipeline was compiled.
+pub(crate) fn note_uncached_pipeline() {
+    UNCACHED_PSO_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+fn debounce_ms_from(val: Option<&str>) -> u64 {
+    val.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(MIN_DEBOUNCE_MS)
+        .max(MIN_DEBOUNCE_MS)
+}
+
+fn debounce_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| debounce_ms_from(std::env::var("LARP_DRIVER_CACHE_DEBOUNCE_MS").ok().as_deref()))
+}
 
 fn parse_quiet_flag(value: &str) -> bool {
     !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
@@ -192,6 +212,59 @@ fn run(every: u64, trim: bool) {
             t0.elapsed().as_millis(),
         );
         look += 1;
+    }
+    if !trim {
+        return;
+    }
+    // Continue low-overhead quiet monitoring after initial LOOKS with >= 2000 ms
+    // settle debounce so fresh gameplay DXCache views are trimmed without soft-faulting.
+    let debounce = Duration::from_millis(debounce_ms());
+    let mut trimmed_gen = UNCACHED_PSO_GEN.load(Ordering::Relaxed);
+    loop {
+        std::thread::sleep(debounce);
+        let gen_seen = UNCACHED_PSO_GEN.load(Ordering::Relaxed);
+        if gen_seen == trimmed_gen {
+            continue;
+        }
+        std::thread::sleep(debounce);
+        let gen_settled = UNCACHED_PSO_GEN.load(Ordering::Relaxed);
+        if gen_settled != gen_seen {
+            continue;
+        }
+        let quiet = quiet_only();
+        let pipeline_quiet = if bg_gate {
+            !crate::pipeline::bulk_building()
+                && crate::pipeline::making() == 0
+                && crate::pipeline::queued_count() == 0
+        } else {
+            crate::pipeline::making() == 0
+        };
+        if quiet && !pipeline_quiet {
+            continue;
+        }
+        let views = find();
+        done.retain(|view| views.contains(view));
+        let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
+        let mut aborted = false;
+        if !fresh.is_empty() {
+            for &view in &fresh {
+                let busy = if bg_gate {
+                    crate::pipeline::making() > 0 || crate::pipeline::bulk_building()
+                } else {
+                    crate::pipeline::making() > 0
+                };
+                if quiet && busy {
+                    aborted = true;
+                    break;
+                }
+                if take_out(view) == 0 {
+                    done.push(view.clone());
+                }
+            }
+        }
+        if !aborted {
+            trimmed_gen = gen_settled;
+        }
     }
 }
 
@@ -418,5 +491,13 @@ mod tests {
         assert!(!parse_quiet_flag("0"));
         assert!(!parse_quiet_flag("off"));
         assert!(!parse_quiet_flag("false"));
+    }
+
+    #[test]
+    fn debounce_floor_prevents_150ms_soft_fault_churn() {
+        assert_eq!(debounce_ms_from(None), 2000);
+        assert_eq!(debounce_ms_from(Some("150")), 2000);
+        assert_eq!(debounce_ms_from(Some("3500")), 3500);
+        assert_eq!(debounce_ms_from(Some("invalid")), 2000);
     }
 }

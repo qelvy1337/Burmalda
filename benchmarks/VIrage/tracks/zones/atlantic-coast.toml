@@ -1,0 +1,14 @@
+# Atlantic coast: 300 m straight, scouted in game on 2026-12-02 (start taken from the
+# player's position and view, arrival 300 m ahead, both checked in the air).
+[route]
+motion = "actor"
+start = [2183.743, 1087.094, 14.36]
+end = [2108.629, 796.650, 14.36]
+step_ms = 50
+
+[[passes]]
+name = "day-night"
+speed_mps = 5.0
+hour = 12
+hour_after_half = 22
+weather = "sunny"

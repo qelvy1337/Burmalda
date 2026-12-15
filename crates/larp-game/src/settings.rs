@@ -409,9 +409,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "off: 1:1 Native Passthrough (Mode 7, No AA, 0 upscaler VRAM) on Series X or TAAU on Series S. dlss / fsr / xess: temporal upscaling (use dlss + native for DLAA).",
+        about: "off: title's own Mode 6 TAAU (TAA and Render scale active, no Frame Generation). dlss / fsr / xess: Mode 7 temporal upscaling (use + native for 1:1 AA with Frame Generation). passthrough: Mode 7 raw 1:1 copy (No AA, 0 upscaler VRAM, Series X only).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("passthrough", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -608,7 +608,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
+        about: "The title's own render size as a part of the output size; active only when Upscaler is off (Mode 6) and ignored by the engine in Mode 7 (DLSS, FSR, XeSS, or Passthrough).",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
         choices: &[
@@ -631,7 +631,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "taa",
         page: Page::Picture,
         label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default).",
+        about: "The title's temporal anti-aliasing (0 off, 1 default, 2 alt); active only when Upscaler is off (Mode 6) and ignored by the engine in Mode 7 (DLSS, FSR, XeSS, or Passthrough).",
         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],

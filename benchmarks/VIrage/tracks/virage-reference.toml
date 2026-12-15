@@ -1,0 +1,31 @@
+# VIrage reference: the common baseline. The camera flies alone (motion = "camera"),
+# smooth on screen. Results from the former reference, which moved the character
+# and flew Emerald Spring as its fifth zone, cannot be compared with these.
+# One game launch plays six zones in sunny weather, each starting at 12:00 and
+# ending at 22:00: four zones of about 300 m at 5 m/s (half and half), a recorded
+# walk through Jason's house (half and half), then a fast drive at 180 km/h (172 s: day and night every
+# 30 s, then night from 90 s). Settings under [override] apply to every included pass.
+
+[override]
+motion = "camera"
+# The game cuts to its idle camera after ~80 s without player input; moving
+# between zones counts as none. Tap the camera stick every 25 s all session long.
+camera_nudge_s = 25
+
+[[include]]
+track = "zones/abismo-key-road"
+
+[[include]]
+track = "zones/vice-city-downtown-1"
+
+[[include]]
+track = "zones/atlantic-coast"
+
+[[include]]
+track = "zones/port-gellhorn-road"
+
+[[include]]
+track = "zones/jason-house"
+
+[[include]]
+track = "zones/fast-drive"

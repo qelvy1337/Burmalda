@@ -51,7 +51,7 @@ use windows::core::Interface;
 
 use crate::object::This;
 
-/// Whether `LARP_UPSCALER` is explicitly pinned to `off`/`0`/`passthrough`/`native`
+/// Whether `LARP_UPSCALER` is explicitly pinned to `4`/`passthrough`/`native`
 /// in the environment.
 pub fn env_passthrough() -> bool {
     static PASSTHROUGH_ENV: OnceLock<bool> = OnceLock::new();
@@ -59,8 +59,18 @@ pub fn env_passthrough() -> bool {
         std::env::var("LARP_UPSCALER").is_ok_and(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "off" | "0" | "native" | "passthrough"
+                "4" | "passthrough" | "native"
             )
+        })
+    })
+}
+
+/// Whether `LARP_UPSCALER` is explicitly pinned to `0`/`off` in the environment.
+fn env_off() -> bool {
+    static OFF_ENV: OnceLock<bool> = OnceLock::new();
+    *OFF_ENV.get_or_init(|| {
+        std::env::var("LARP_UPSCALER").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")
         })
     })
 }
@@ -82,7 +92,8 @@ pub fn passthrough_ready() -> bool {
 
 /// The title's upscaler is answered through our FidelityFX hook (`DLSS`, `FSR`,
 /// `XeSS`, or `PASSTHROUGH` on Series X). `LARP_UPSCALER=taau` (or `off` on
-/// Series S) leaves the title's own Mode 6 TAAU unhooked.
+/// Series S) leaves the title's own Mode 6 TAAU unhooked; on Series X `off` keeps
+/// hooks installed so live F10 switching `off <-> dlss/fsr/xess/passthrough` works.
 pub fn wanted() -> bool {
     // Title startup checks this before preparing either upscaler on the host device.
     crate::streamline::load_mfg_unlocker();
@@ -90,7 +101,7 @@ pub fn wanted() -> bool {
     if env_taau() {
         return false;
     }
-    if env_passthrough() {
+    if env_off() || env_passthrough() {
         return passthrough_ready();
     }
     true
@@ -251,7 +262,9 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
+    if asked == PASSTHROUGH && !ready(PASSTHROUGH) {
+        said.push("Passthrough is Series X only; using title's own Mode 6.".to_owned());
+    } else if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1].get().map_or("not readied", String::as_str);
         said.push(format!("{} not there: {why}.", name(asked)));
     }
@@ -263,11 +276,16 @@ pub fn status() -> String {
             DLSS => said.push("DLSS answers.".to_owned()),
             FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
             XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
-            PASSTHROUGH => said.push("1:1 Native Passthrough answers (Mode 7, No AA, 0 upscaler VRAM).".to_owned()),
-            _ => {}
+            PASSTHROUGH => said.push("1:1 Native Passthrough answers (Mode 7, No AA, 0 upscaler VRAM; ignores TAA & Render scale).".to_owned()),
+            _ => said.push("Title's own Mode 6 answers (TAA & Render scale active; Frame Generation inactive).".to_owned()),
         },
     }
     said.join(" ")
+}
+
+/// Name of the active upscaler mode for F10 menu status lines.
+pub fn active_name() -> &'static str {
+    name(upscaler())
 }
 
 /// What the title is answered with: at its first question what is asked,
@@ -412,7 +430,7 @@ fn render_size_for(upscaler: u32, scale_f32: f32, width: i32, height: i32, exact
         return (w, h);
     }
     if exact
-        && upscaler == DLSS
+        && matches!(upscaler, DLSS | FSR | XESS)
         && scale_f32 >= NATIVE
         && width > 0
         && height > 0
@@ -2220,7 +2238,7 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Context, DLSS, FFX_OK, GRID, NATIVE, OWN, PASSTHROUGH, QUERY_JITTER_OFFSET, QUERY_PHASE_COUNT,
+        Context, DLSS, FFX_OK, FSR, GRID, NATIVE, OWN, PASSTHROUGH, QUERY_JITTER_OFFSET, QUERY_PHASE_COUNT, XESS,
         formats_copy_compatible, perf_quality, query, render_size_for, sanitize_pre_exposure,
     };
     use std::ffi::c_void;
@@ -2244,14 +2262,19 @@ mod tests {
     fn exact_native_avoids_1072_snap_and_respects_guards() {
         assert_eq!(render_size_for(DLSS, 1.0, 1920, 1080, true), (1920, 1080));
         assert_eq!(render_size_for(DLSS, NATIVE, 1920, 1080, true), (1920, 1080));
+        assert_eq!(render_size_for(FSR, 1.0, 1920, 1080, true), (1920, 1080));
+        assert_eq!(render_size_for(FSR, NATIVE, 1920, 1080, true), (1920, 1080));
+        assert_eq!(render_size_for(XESS, 1.0, 1920, 1080, true), (1920, 1080));
         // Opt-out falls back to 16-line grid (1072).
         assert_eq!(render_size_for(DLSS, 1.0, 1920, 1080, false), (1920, 1072));
+        assert_eq!(render_size_for(FSR, 1.0, 1920, 1080, false), (1920, 1072));
         // Non-native scales still snap to grid.
         assert_eq!(render_size_for(DLSS, 2.0 / 3.0, 1920, 1080, true), (1280, 720));
+        assert_eq!(render_size_for(FSR, 2.0 / 3.0, 1920, 1080, true), (1280, 720));
         // Non-div-8 or >4096 falls back to grid.
         assert_eq!(render_size_for(DLSS, 1.0, 1924, 1080, true), (1924 / GRID * GRID, 1072));
         assert_eq!(render_size_for(DLSS, 1.0, 5120, 1440, true), (5120 / GRID * GRID, 1440));
-        // Non-DLSS keeps grid behavior.
+        // Title's own Mode 6 keeps grid behavior.
         assert_eq!(render_size_for(OWN, 1.0, 1920, 1080, true), (1920, 1072));
     }
 

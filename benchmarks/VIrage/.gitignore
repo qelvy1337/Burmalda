@@ -1,0 +1,13 @@
+/local/
+/runs/
+__pycache__/
+/.venv/
+/.env
+/.env.*
+/dist/
+/build/
+*.dmp
+*.asi
+*.dll
+*.exe
+*.rpf

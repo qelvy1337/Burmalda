@@ -1160,6 +1160,10 @@ fn dstorage_worker_count_for(plan: &PlacementPlan, mode_val: Mode, ram_cap: usiz
     let cap = ram_cap.min(parallelism.max(1));
     if mode_val != Mode::Free && plan.has_disjoint_background() && plan.bg_phys_cores >= 4 {
         cap.min(plan.bg_phys_cores.clamp(4, 6))
+    } else if !plan.has_disjoint_background() && parallelism <= 12 {
+        // Homogeneous <=12T (e.g. Ryzen 5 8400F): cap DirectStorage decompression
+        // workers at 2 so bursts never starve title or list translation threads.
+        cap.min(2)
     } else if plan.fast_phys_cores >= 4 {
         cap.min((plan.fast_phys_cores / 2).clamp(4, 6))
     } else {
@@ -1562,9 +1566,20 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
-/// Caps title thread priority requests on 6-core/12-thread and smaller CPUs
+/// Effective logical processor count for the title's fast-core pool (measures
+/// `fast_ids.len()` under `SetThreadSelectedCpuSets` so hybrid 6P/12T+4E CPUs like
+/// i5-14400F are correctly recognized as a 12-thread fast pool).
+fn fast_pool_threads(cpusets: bool, fast_ids_len: usize, bound_mask: Option<usize>, logical: usize) -> usize {
+    if cpusets && fast_ids_len > 0 {
+        fast_ids_len
+    } else {
+        bound_mask.map(|m| m.count_ones() as usize).unwrap_or(logical)
+    }
+}
+
+/// Caps title thread priority requests on 6-core/12-thread and smaller fast pools
 /// (`LARP_TITLE_PRIORITY_MAX`, default `1` = `THREAD_PRIORITY_ABOVE_NORMAL` on
-/// <=12 logical processors, unclamped on larger CPUs; MiniXS #501).
+/// <=12 fast-pool logical processors, unclamped on larger CPUs; MiniXS #501).
 fn title_priority_max() -> Option<i32> {
     static MAX: OnceLock<Option<i32>> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -1579,11 +1594,18 @@ fn title_priority_max() -> Option<i32> {
             }
         }
         let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-        if logical <= 12 {
+        let fast_pool = fast_pool_threads(
+            cpusets_active(),
+            global_plan().fast_ids.len(),
+            bound_to(),
+            logical,
+        );
+        if fast_pool <= 12 {
             tracing::info!(
                 max_priority = 1,
+                fast_pool,
                 logical,
-                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T CPU (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T fast pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
             );
             Some(1)
         } else {
@@ -1879,7 +1901,11 @@ mod tests {
         let r8400f = PlacementPlan::from_nodes(&r8400f_nodes);
         assert_eq!(r8400f.fast_phys_cores, 6);
         assert_eq!(r8400f.fast_smt_threads, 6);
-        assert_eq!(dstorage_worker_count_for(&r8400f, Mode::Fast, 12, 12), 4);
+        assert_eq!(dstorage_worker_count_for(&r8400f, Mode::Fast, 12, 12), 2);
+        // Fast-pool thread count drives title_priority_max() (Rig B 14400F 12T capped; Rig C 16T/8P uncapped)
+        assert_eq!(super::fast_pool_threads(true, r14400f.fast_ids.len(), None, 16), 12);
+        assert_eq!(super::fast_pool_threads(true, 16, None, 28), 16);
+        assert_eq!(super::fast_pool_threads(false, 12, Some(0xFFF), 16), 12);
         // #4881 guard: never pass raw console bitmasks to Win32 SetThreadAffinityMask
         assert_eq!(
             decide_affinity_mask(Mode::Fast, None, true, 1 << 4, |_| unreachable!()),

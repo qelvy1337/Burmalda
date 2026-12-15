@@ -4564,13 +4564,13 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(|s| (s, address, address.saturating_add(1), end))
+    lookup(address, len, end, true).map(|s| (s, address, address.saturating_add(1), end))
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
 /// ask that uses the copy and lets it go.
 #[track_caller]
-pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
+fn found_inner(address: u64, len: u64, allow_loose: bool) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
@@ -4600,7 +4600,20 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    lookup(address, len, end, allow_loose).map(Found::Shared)
+}
+
+#[track_caller]
+pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
+    found_inner(address, len, true)
+}
+
+/// Looks up a registered host copy (`pieces`, fed heap, or `BUFFERS`) wholly
+/// containing `[address, address + len)`. Never allocates or reuses a `LOOSE`
+/// title-memory window.
+#[track_caller]
+pub(crate) fn found_registered(address: u64, len: u64) -> Option<Found> {
+    found_inner(address, len, false)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -5001,7 +5014,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, end: u64, allow_loose: bool) -> Option<Arc<Shadow>> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -5013,7 +5026,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, until)) = holding_span(&map, address, end) else {
-                return missed(map, address, end, len);
+                return if allow_loose { missed(map, address, end, len) } else { None };
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
@@ -5349,33 +5362,15 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
-/// Evicts any loose window intersecting a newly taken GPU buffer `[at, at + len)`.
-/// Must NEVER be called while `regions::OWNED` write lock is held.
-pub(crate) fn evict_loose_overlapping(at: u64, len: u64) {
-    let Some(end) = at.checked_add(len).filter(|_| len > 0) else {
-        return;
-    };
-    let evicted: Vec<(u64, u64)> = {
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = map
-            .keys()
-            .copied()
-            .filter(|&(k, l)| k < end && k.saturating_add(l) > at)
-            .collect();
-        for key in &keys {
-            map.remove(key);
-        }
-        keys
-    };
-    for (k, l) in evicted {
-        crate::descriptor::stage::changed(k, k.saturating_add(l));
-    }
+fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (u64, u64) {
+    let until = if unsized_ask { window_end } else { end };
+    (address, until.max(address.saturating_add(1)) - address)
 }
 
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut start, mut len) = window_of(address, end, WINDOW);
+    let (start, len) = window_of(address, end, WINDOW);
     if start < NULL_PAGE {
         drop(map);
         #[cfg(feature = "diagnostics")]
@@ -5393,15 +5388,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     };
     if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
-    }
-    // Also reuse any clamped loose window that already encloses `[address, end)`.
-    if let Some((_, shadow)) = map
-        .range(..=(address, u64::MAX))
-        .rev()
-        .find(|&(&(k, l), _)| k <= address && k.saturating_add(l) >= end)
-    {
+        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+        if crate::regions::touches_taken(at as usize, bytes as usize) {
+            crate::regions::ask_reaches_taken(
+                address as usize,
+                bytes as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
+        }
         note(shadow);
         return Some(shadow.clone());
     }
@@ -5417,23 +5413,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Clamp the 4 MiB loose window around adjacent `Owner::Taken` buffers when
-    // clamping leaves at least 64 KiB enclosing `[address, end)`.
     if crate::regions::touches_taken(start as usize, len as usize) {
-        if let Some((cs, cl)) = crate::regions::clamp_around_taken(
+        crate::regions::window_over_taken(
             address as usize,
-            end as usize,
+            (end - address) as usize,
             start as usize,
             len as usize,
-        ) && cl >= (64usize << 10)
-        {
-            start = cs as u64;
-            len = cl as u64;
-        }
-        if crate::regions::touches_taken(start as usize, len as usize) {
-            crate::regions::window_over_taken(
+            std::panic::Location::caller(),
+        );
+        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+        if crate::regions::touches_taken(at as usize, bytes as usize) {
+            crate::regions::ask_reaches_taken(
                 address as usize,
-                (end - address) as usize,
+                bytes as usize,
                 start as usize,
                 len as usize,
                 std::panic::Location::caller(),
@@ -6247,5 +6239,17 @@ mod carded_tests {
         assert_eq!(Arc::strong_count(slot), 2);
         drop(shared);
         assert_eq!(Arc::strong_count(slot), 1);
+    }
+}
+
+#[cfg(test)]
+mod window_reach_tests {
+    use super::window_reach;
+
+    #[test]
+    fn sized_and_unsized_reach_clamp_cleanly() {
+        assert_eq!(window_reach(0x410_0000, 0x410_1000, 0x440_0000, false), (0x410_0000, 0x1000));
+        assert_eq!(window_reach(0x410_0000, 0x410_1000, 0x440_0000, true), (0x410_0000, 0x30_0000));
+        assert_eq!(window_reach(0x410_0000, 0x410_0000, 0x440_0000, false), (0x410_0000, 1));
     }
 }

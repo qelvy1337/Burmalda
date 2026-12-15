@@ -1,0 +1,14 @@
+# Abismo Key road: from the shore out over the water, 300 m, scouted in game on 2026-12-02.
+# Points were marked at street level; the route flies 12 m above the start's ground.
+[route]
+motion = "actor"
+start = [-6322.322, -6898.066, 17.42]
+end = [-6031.066, -6969.968, 17.01]
+step_ms = 50
+
+[[passes]]
+name = "day-night"
+speed_mps = 5.0
+hour = 12
+hour_after_half = 22
+weather = "sunny"

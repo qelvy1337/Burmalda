@@ -1,0 +1,3 @@
+# track.sha256 in run.json hashes these files byte for byte. A checkout that
+# turned LF into CRLF would give the same track another hash.
+/tracks/**/*.toml text eol=lf

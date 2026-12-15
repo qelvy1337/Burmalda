@@ -1,0 +1,16 @@
+Sources of VIrage @VERSION@
+
+virage\          VIrage: the runner, the plugins and the scripts that build the release
+scripthook-vi\   ScriptHook VI @REVISION@
+                 as compiled, with VIrage's changes applied
+libraries\       The libraries compiled into ScriptHook VI, at the revisions used
+
+To build it all again, from virage\ (see docs\development.md):
+
+  uv run --locked --group release python package.py
+
+That fetches ScriptHook VI and the libraries from their repositories. To build the
+copies here instead, from scripthook-vi\, with Visual Studio 2022:
+
+  cmake -B build -G "Visual Studio 17 2022" -A x64 @LIBRARIES@
+  cmake --build build --config Release

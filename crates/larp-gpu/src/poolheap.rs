@@ -58,16 +58,30 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH,
+    D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2,
+    ID3D12Device1, ID3D12Heap, ID3D12Object, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
+
+const _: () = {
+    assert!(size_of::<u64>() == 8);
+};
+
+// Dedicated GUID strictly for the 8-byte monotonic `u64` heap-ID private data
+// (never pass `SetPrivateDataInterface` on this GUID; `POOL_HEAP_KEY` keeps the COM ref).
+const POOL_HEAP_ID_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x6d91a4c2_3b8e_4f19_a507_2c4e8f1b7d30);
+static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
+static PENDING_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 const PAGE: usize = 64 << 10;
 
@@ -78,6 +92,8 @@ struct Member {
     object: usize,
     /// The end of its title memory.
     end: usize,
+    /// Pool placement epoch when this member was registered.
+    placement: u64,
     /// Its host copy's description (a buffer's: its bytes on 64 KiB), and
     /// the formats a texture's host copy is made castable to
     /// (`crate::formatviews::casts_for`).
@@ -99,8 +115,31 @@ struct Layout {
     /// (`crate::regions::pool_placements`).
     placement: u64,
     heaps: Vec<ID3D12Heap>,
+    heap_ids: Vec<u64>,
+    heap_bytes: Vec<u64>,
     places: HashMap<usize, Place>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetireStage {
+    PendingStageA { retire_after: u64 },
+    StageBSwept { drop_after: u64 },
+    ReadyToDrop,
+}
+
+struct RetiredHeap {
+    heap: ID3D12Heap,
+    heap_id: u64,
+    bytes: u64,
+    stage: RetireStage,
+    cleared_static: usize,
+    cleared_dyn: usize,
+    placed_tex_matches: usize,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for RetiredHeap {}
+
+static PENDING_RETIRE: Mutex<Vec<RetiredHeap>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
 struct State {
@@ -147,7 +186,17 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    let placement = crate::regions::pool_placements();
+    state().get_or_insert_with(State::default).members.insert(
+        address,
+        Member {
+            object,
+            end,
+            placement,
+            desc,
+            casts,
+        },
+    );
 }
 
 /// `object` at `address` ended.
@@ -185,6 +234,165 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+fn stamp_heap_id(object: &ID3D12Object, id: u64) {
+    let bytes = id.to_ne_bytes();
+    // SAFETY: valid D3D12 object and 8-byte stack buffer for dedicated `POOL_HEAP_ID_KEY`.
+    let _ = unsafe { object.SetPrivateData(&POOL_HEAP_ID_KEY, bytes.len() as u32, Some(bytes.as_ptr().cast())) };
+}
+
+fn read_heap_id(object: &ID3D12Object) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    let mut size = buf.len() as u32;
+    // SAFETY: `size` is initialized to 8 before calling `GetPrivateData`.
+    let res = unsafe { object.GetPrivateData(&POOL_HEAP_ID_KEY, &mut size, Some(buf.as_mut_ptr().cast())) };
+    (res.is_ok() && size == buf.len() as u32).then(|| u64::from_ne_bytes(buf))
+}
+
+/// Returns the monotonic alias-pool heap ID stamped on `resource`, if any.
+pub(crate) fn heap_id_of(resource: &ID3D12Resource) -> Option<u64> {
+    read_heap_id(resource)
+}
+
+fn demote_heap_low(heap: &ID3D12Heap) {
+    let Some(host) = crate::host::host() else { return };
+    if let Ok(dev1) = host.device.cast::<ID3D12Device1>()
+        && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
+    {
+        let objects = [Some(pageable)];
+        let priorities = [D3D12_RESIDENCY_PRIORITY_LOW];
+        // SAFETY: single valid heap pageable and matching priority pointer.
+        let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    }
+}
+
+fn retire_layouts(stale: Vec<Layout>, members_before: usize, members_pruned: usize, members_active: usize) {
+    let mut queued = Vec::new();
+    for layout in stale {
+        for ((heap, heap_id), bytes) in layout.heaps.into_iter().zip(layout.heap_ids).zip(layout.heap_bytes) {
+            demote_heap_low(&heap);
+            tracing::info!(
+                heap_id,
+                bytes_mb = bytes >> 20,
+                members_before,
+                members_pruned,
+                members_active,
+                "alias pool: queued retire priority=LOW"
+            );
+            queued.push(RetiredHeap {
+                heap,
+                heap_id,
+                bytes,
+                stage: RetireStage::PendingStageA { retire_after: 0 },
+                cleared_static: 0,
+                cleared_dyn: 0,
+                placed_tex_matches: 0,
+            });
+        }
+    }
+    if queued.is_empty() {
+        return;
+    }
+    let mut pending = PENDING_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+    pending.extend(queued);
+    PENDING_COUNT.store(pending.len(), Release);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetireGate {
+    stage: RetireStage,
+}
+
+impl RetireGate {
+    fn step_stage_ab(&mut self, completed_submission: u64, current_submission: u64) -> bool {
+        if let RetireStage::PendingStageA { retire_after } = &mut self.stage {
+            if *retire_after == 0 {
+                // Strictly greater than `completed_submission` so idle submits never collapse in 0-wait.
+                *retire_after = current_submission.max(completed_submission.saturating_add(1));
+            }
+            return completed_submission >= *retire_after;
+        }
+        false
+    }
+
+    fn mark_swept(&mut self, completed_submission: u64, current_submission: u64) {
+        self.stage = RetireStage::StageBSwept {
+            drop_after: current_submission.max(completed_submission.saturating_add(1)),
+        };
+    }
+
+    fn ready_to_drop(&mut self, completed_submission: u64) -> bool {
+        if let RetireStage::StageBSwept { drop_after } = self.stage
+            && completed_submission >= drop_after
+        {
+            self.stage = RetireStage::ReadyToDrop;
+            return true;
+        }
+        false
+    }
+}
+
+/// Drains retired alias-pool heaps in fence-safe stages from `Host::submit`
+/// with zero resource, descriptor, or pool state locks held.
+pub(crate) fn drain_retired(completed_submission: u64, current_submission: u64) {
+    if PENDING_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let (to_sweep, to_drop) = {
+        let mut pending = PENDING_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut to_sweep = Vec::new();
+        let mut to_drop = Vec::new();
+        let mut i = 0;
+        while i < pending.len() {
+            let mut gate = RetireGate { stage: pending[i].stage };
+            if gate.ready_to_drop(completed_submission) {
+                pending[i].stage = gate.stage;
+                to_drop.push(pending.swap_remove(i));
+                continue;
+            }
+            let should_sweep = gate.step_stage_ab(completed_submission, current_submission);
+            pending[i].stage = gate.stage;
+            if should_sweep {
+                to_sweep.push(pending[i].heap_id);
+            }
+            i += 1;
+        }
+        PENDING_COUNT.store(pending.len(), Release);
+        (to_sweep, to_drop)
+    };
+
+    if !to_sweep.is_empty() {
+        let (cleared_static, cleared_dyn) = crate::descriptor::retire_pool_heaps(&to_sweep);
+        let placed_tex_matches = crate::resource::count_placed_textures_in_pool_heaps(&to_sweep);
+        let mut pending = PENDING_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+        for item in pending.iter_mut() {
+            if to_sweep.contains(&item.heap_id) {
+                let mut gate = RetireGate { stage: item.stage };
+                gate.mark_swept(completed_submission, current_submission);
+                item.stage = gate.stage;
+                item.cleared_static = cleared_static;
+                item.cleared_dyn = cleared_dyn;
+                item.placed_tex_matches = placed_tex_matches;
+            }
+        }
+        PENDING_COUNT.store(pending.len(), Release);
+    }
+
+    for item in to_drop {
+        let external_refs_at_drop = crate::host::references(&item.heap).saturating_sub(1);
+        let RetiredHeap { heap, heap_id, bytes, cleared_static, cleared_dyn, placed_tex_matches, .. } = item;
+        drop(heap);
+        tracing::info!(
+            heap_id,
+            bytes_mb = bytes >> 20,
+            cleared_static,
+            cleared_dyn,
+            placed_tex_matches,
+            external_refs_at_drop,
+            "alias pool: retired heap"
+        );
+    }
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
@@ -194,7 +402,12 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
-        Ok(()) => true,
+        Ok(()) => {
+            if let Some(heap_id) = read_heap_id(heap) {
+                stamp_heap_id(resource, heap_id);
+            }
+            true
+        }
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
@@ -234,26 +447,47 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
-    if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+    let has_current = s.layouts.iter().any(|l| l.range == range && l.placement == placement);
+    if !has_current || s.layouts.iter().any(|l| l.placement != placement) {
         // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
+        // the title freed: demoted to LOW before creating new heaps and retired
+        // fence-safely after GPU completion.
         let live = crate::regions::pool_ranges();
-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        if s.refused.contains(&(range.0, range.1, placement)) {
-            return None;
+        let mut stale = Vec::new();
+        let mut i = 0;
+        while i < s.layouts.len() {
+            let keep = s.layouts[i].placement == placement && live.contains(&s.layouts[i].range);
+            if keep {
+                i += 1;
+            } else {
+                stale.push(s.layouts.swap_remove(i));
+            }
         }
-        match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
-            Err(Why::Busy) => {
-                COUNT[BUSY].fetch_add(1, Relaxed);
+        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        let members_before = s.members.len();
+        // Prune stale-placement or out-of-range guest allocations unconditionally,
+        // even when `stale` is empty, preventing VA-reuse ghost members.
+        s.members.retain(|&addr, m| m.placement == placement && live.iter().any(|&(lo, hi)| addr >= lo && addr < hi));
+        if !stale.is_empty() {
+            let members_active = s.members.len();
+            let members_pruned = members_before.saturating_sub(members_active);
+            retire_layouts(stale, members_before, members_pruned, members_active);
+        }
+        if !has_current {
+            if s.refused.contains(&(range.0, range.1, placement)) {
                 return None;
             }
-            Err(Why::NoHeap) => {
-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
-                s.refused.push((range.0, range.1, placement));
-                return None;
+            match lay_out(&s.members, range, placement) {
+                Ok(layout) => s.layouts.push(layout),
+                Err(Why::Busy) => {
+                    COUNT[BUSY].fetch_add(1, Relaxed);
+                    return None;
+                }
+                Err(Why::NoHeap) => {
+                    COUNT[NO_HEAP].fetch_add(1, Relaxed);
+                    s.refused.push((range.0, range.1, placement));
+                    return None;
+                }
             }
         }
     }
@@ -404,6 +638,18 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         allowed_overlap(common[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size)
     };
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if !shares[i][j] {
+                continue;
+            }
+            let c = if common.is_empty() { 0 } else { common[i][j] };
+            if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), c) {
+                shares[i][j] = false;
+                shares[j][i] = false;
+            }
+        }
+    }
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
     // with it, by no more than the common-byte limit above.
@@ -441,6 +687,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut heap_ids: Vec<u64> = Vec::new();
+    let mut heap_bytes: Vec<u64> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
@@ -462,6 +710,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             );
             return Err(Why::NoHeap);
         };
+        let heap_id = NEXT_HEAP_ID.fetch_add(1, Relaxed);
+        stamp_heap_id(&heap, heap_id);
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         // larpcity #3789 / #4650: the pool's members are the title's render targets and
@@ -482,6 +732,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         held += desc.SizeInBytes;
         heaps.push(heap);
+        heap_ids.push(heap_id);
+        heap_bytes.push(desc.SizeInBytes);
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
@@ -504,7 +756,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .enumerate()
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, heaps, heap_ids, heap_bytes, places })
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -584,6 +836,38 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
     scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
 }
 
+/// Shoreline float pair (`RGBA32F` UAV vs `R11G11B10_FLOAT` RT|UAV, PR #443 / #322).
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// Partially overlapping shoreline float pairs must stay disjoint in placed alias heaps.
+fn incompatible_float_alias(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    is_shoreline_float_pair(a, b)
+}
+
 #[cfg(test)]
 mod overlap_tests {
     use super::allowed_overlap;
@@ -596,5 +880,43 @@ mod overlap_tests {
         assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
         // Full overlap caps at the smaller member's host size.
         assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn retire_gate_stages_advance_only_after_fence_completion() {
+        let mut gate = super::RetireGate { stage: super::RetireStage::PendingStageA { retire_after: 0 } };
+        // Idle submit (completed == current == 10) must NOT collapse in 0-wait.
+        assert!(!gate.step_stage_ab(10, 10));
+        assert_eq!(gate.stage, super::RetireStage::PendingStageA { retire_after: 11 });
+        assert!(!gate.ready_to_drop(10));
+        // Completed >= 11 unlocks descriptor sweep, then stamps drop_after > 11.
+        assert!(gate.step_stage_ab(11, 11));
+        gate.mark_swept(11, 11);
+        assert_eq!(gate.stage, super::RetireStage::StageBSwept { drop_after: 12 });
+        assert!(!gate.ready_to_drop(11));
+        assert!(gate.ready_to_drop(12));
+        assert_eq!(gate.stage, super::RetireStage::ReadyToDrop);
+    }
+
+    #[test]
+    fn shoreline_rgba32f_and_r11g11b10_partially_overlapping_cannot_alias() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let full = 4 << 20;
+        let part = 2 << 20;
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        assert!(super::incompatible_float_alias((&storage, full), (&target, part), part));
+        assert!(!super::incompatible_float_alias((&storage, full), (&target, full), full));
     }
 }

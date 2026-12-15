@@ -194,6 +194,15 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
+/// Active pooled block size selected for streamed textures (32 MiB on tight
+/// budgets, 64 MiB otherwise, unless overridden via `LARP_TEX_BLOCK_MB`).
+pub(crate) fn block() -> u64 {
+    ALLOCATOR
+        .get()
+        .and_then(|a| a.as_ref())
+        .map_or(BLOCK, |a| a.block)
+}
+
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.

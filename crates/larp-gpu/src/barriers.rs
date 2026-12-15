@@ -81,9 +81,17 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
-    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
-    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST,
+    D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST,
+    D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_ALL,
+    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+    D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
+    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_RAYTRACING, D3D12_BARRIER_SYNC_SPLIT,
+    D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+    D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -91,12 +99,13 @@ use crate::host::HostList;
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
-pub(crate) const SYNC_ALL: u32 = 0x1;
+pub(crate) const SYNC_ALL: u32 = D3D12_BARRIER_SYNC_ALL.0 as u32;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
-pub(crate) const SYNC_COPY: u32 = 0x200;
-pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+pub(crate) const SYNC_COPY: u32 = D3D12_BARRIER_SYNC_COPY.0 as u32;
+pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_SPLIT: u32 = D3D12_BARRIER_SYNC_SPLIT.0 as u32;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
@@ -122,7 +131,19 @@ const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_UAV: u32 = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32;
+const LAYOUT_DIRECT_COPY_DEST: u32 = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST.0 as u32;
+const LAYOUT_COMPUTE_UAV: u32 = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32;
+const LAYOUT_COMPUTE_COPY_DEST: u32 = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST.0 as u32;
 const LAYOUT_DISPLAYED: u32 = 31;
+
+const _: () = {
+    assert!(SYNC_SPLIT == 0x8000_0000);
+    assert!(LAYOUT_DIRECT_UAV == 20);
+    assert!(LAYOUT_DIRECT_COPY_DEST == 23);
+    assert!(LAYOUT_COMPUTE_UAV == 26);
+    assert!(LAYOUT_COMPUTE_COPY_DEST == 29);
+};
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
 /// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
@@ -231,7 +252,10 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(
+        layout,
+        2 | 3 | 4 | 8 | 10 | LAYOUT_DIRECT_UAV | LAYOUT_DIRECT_COPY_DEST | LAYOUT_COMPUTE_UAV | LAYOUT_COMPUTE_COPY_DEST
+    )
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -239,12 +263,18 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
-    // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    // (ALL names every stage: no other bit goes with it. SPLIT and NONE also
+    // stand alone.)
+    let with_copy = |sync: u32| {
+        if sync & SYNC_ALL != 0 || sync == SYNC_NONE || sync == SYNC_SPLIT {
+            sync
+        } else {
+            sync | SYNC_COPY
+        }
+    };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UAV | LAYOUT_COMPUTE_UAV if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
@@ -814,15 +844,10 @@ fn layout_touches_twin(layout: u32) -> bool {
 fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
     let emit_global = layout_touches_twin(from) || layout_touches_twin(to);
     let discarded = (flags & BARRIER_FLAG_DISCARD) != 0;
-    let copy = if to == LAYOUT_UNORDERED_ACCESS
-        && !discarded
-        && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-    {
+    let is_uav = |layout| matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UAV | LAYOUT_COMPUTE_UAV);
+    let copy = if is_uav(to) && !discarded && !is_uav(from) && from != LAYOUT_UNDEFINED {
         Some(true)
-    } else if from == LAYOUT_UNORDERED_ACCESS
-        && !discarded
-        && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-    {
+    } else if is_uav(from) && !discarded && !is_uav(to) && to != LAYOUT_UNDEFINED {
         Some(false)
     } else {
         None
@@ -1170,10 +1195,19 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
-    // Valid on COMPUTE: ALL, COMPUTE_SHADING, COPY, EXECUTE_INDIRECT,
-    // BUILD/COPY/EMIT_POSTBUILD_INFO RTAS, CLEAR_UAV, SPLIT.
-    const VALID: u32 = 0x1 | 0x80 | 0x200 | 0x800 | 0x80_0000 | 0x100_0000 | 0x200_0000 | 0x400_0000 | 0x8000_0000;
-    if sync == SYNC_NONE || sync == SYNC_ALL {
+    // Valid on COMPUTE: ALL, COMPUTE_SHADING, RAYTRACING, COPY, EXECUTE_INDIRECT,
+    // EMIT_RTAS_POSTBUILD_INFO, CLEAR_UAV, BUILD_RTAS, COPY_RTAS, SPLIT.
+    const VALID: u32 = (D3D12_BARRIER_SYNC_ALL.0
+        | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_RAYTRACING.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_SPLIT.0) as u32;
+    if sync == SYNC_NONE || sync == SYNC_ALL || sync == SYNC_SPLIT {
         return sync;
     }
     let kept = sync & VALID;
@@ -2028,9 +2062,29 @@ mod tests {
         );
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0), (true, None));
 
-        // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV emits global.
+        // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV mirrors UAV.
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
-        assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+        assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, Some(false)));
+        assert_eq!(twin_barrier_actions(LAYOUT_SHADER_RESOURCE, 26, 0), (true, Some(true)));
+        assert_eq!(twin_barrier_actions(20, 26, 0), (true, None));
+    }
+
+    #[test]
+    fn m30f_sdk_barriers_split_sync_and_queue_layouts() {
+        // SYNC_SPLIT must never have SYNC_COPY ORed into it.
+        assert_eq!(side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_SPLIT, false), (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_SPLIT));
+        assert_eq!(side(LAYOUT_DIRECT_UAV, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY));
+        assert_eq!(side(LAYOUT_COMPUTE_UAV, ACCESS_UNORDERED_ACCESS, SYNC_SPLIT, true), (LAYOUT_COMMON, ACCESS_COMMON, SYNC_SPLIT));
+        // written_layout includes 20, 23, 26, 29.
+        for l in [20, 23, 26, 29] {
+            assert!(written_layout(l), "layout {l} must count as written");
+        }
+        // compute_sync preserves official DXR/CLEAR_UAV bits and drops invalid 0x200_0000.
+        let rtas = D3D12_BARRIER_SYNC_RAYTRACING.0 as u32
+            | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32
+            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32;
+        assert_eq!(compute_sync(rtas), rtas);
+        assert_eq!(compute_sync(SYNC_SPLIT), SYNC_SPLIT);
     }
 
     #[test]

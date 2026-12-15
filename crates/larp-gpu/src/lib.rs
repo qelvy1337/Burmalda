@@ -93,6 +93,7 @@ pub mod list;
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod perf_flags;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -138,10 +139,10 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    FrameRole, PipelineWorkerPhase, alt_enter, ask_display_mode, display_mode_status,
-    on_background_thread, on_every_report, on_failure, on_frame_role, on_frame_thread,
-    on_list_worker, on_pipeline_worker_phase, on_report, on_window_input, set_frame_threads,
-    window_input,
+    FrameRole, PipelineWorkerPhase, alt_enter, ask_display_mode, closes_game_window,
+    display_mode_status, on_background_thread, on_every_report, on_failure, on_frame_role,
+    on_frame_thread, on_list_worker, on_pipeline_worker_phase, on_report, on_window_gone,
+    on_window_input, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

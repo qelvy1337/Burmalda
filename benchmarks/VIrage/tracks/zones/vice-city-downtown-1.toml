@@ -1,0 +1,14 @@
+# Vice City downtown 1: 300 m straight, scouted in game on 2026-12-02 (start marked on foot,
+# arrival placed 300 m ahead along the camera's direction and checked in the air).
+[route]
+motion = "actor"
+start = [-765.245, -810.482, 15.82]
+end = [-710.060, -515.601, 15.82]
+step_ms = 50
+
+[[passes]]
+name = "day-night"
+speed_mps = 5.0
+hour = 12
+hour_after_half = 22
+weather = "sunny"
